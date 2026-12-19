@@ -1,0 +1,46 @@
+name: Offline checks
+on: [push, pull_request]
+permissions:
+  contents: read
+concurrency:
+  group: offline-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  offline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:17.9-bookworm
+        env:
+          POSTGRES_USER: vc_ci
+          POSTGRES_PASSWORD: offline-test-only
+          POSTGRES_DB: vibecoding_test
+        ports:
+          - 127.0.0.1:55432:5432
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U vc_ci -d vibecoding_test"
+          --health-interval 3s --health-timeout 3s --health-retries 15
+    env:
+      TEST_DATABASE_URL: postgresql+asyncpg://vc_ci:offline-test-only@127.0.0.1:55432/vibecoding_test
+      VC_REQUIRE_TEST_DB: "1"
+      LIVE_ENABLED: "false"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.9.18"
+      - run: uv python install
+      - run: uv sync --locked
+      - run: uv run --no-sync ruff check .
+      - run: uv run --no-sync ruff format --check .
+      - run: uv run --no-sync mypy
+      - run: uv run --no-sync python -m pytest -m "not live" --junitxml=offline.xml
+      - run: uv run --no-sync python -m scripts.eval_run
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: offline-junit
+          path: offline.xml
+          if-no-files-found: ignore
+          retention-days: 7

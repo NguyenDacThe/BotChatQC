@@ -1,0 +1,20 @@
+name: vc-policy-app
+services:
+  postgres:
+    image: postgres:17.9-bookworm
+    environment:
+      POSTGRES_DB: ${APP_DB_NAME:-vibecoding}
+      POSTGRES_USER: vibecoding
+      POSTGRES_PASSWORD: ${APP_DB_PASSWORD:?set APP_DB_PASSWORD in local .env}
+    ports:
+      - "127.0.0.1:${APP_DB_PORT:-55432}:5432"
+    volumes:
+      - app_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U vibecoding -d ${APP_DB_NAME:-vibecoding}"]
+      interval: 3s
+      timeout: 3s
+      retries: 15
+    mem_limit: 512m
+volumes:
+  app_pgdata:

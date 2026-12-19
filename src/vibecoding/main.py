@@ -1,0 +1,299 @@
+import asyncio
+import logging
+import re
+import unicodedata
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
+from time import monotonic
+from typing import Annotated, Literal
+from uuid import UUID, uuid4
+
+from fastapi import Depends, FastAPI, Request, Response
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+from sqlalchemy.ext.asyncio import async_sessionmaker
+from starlette.exceptions import HTTPException
+
+from vibecoding.chat import ChatReply, FixturePipeline
+from vibecoding.config import Settings
+from vibecoding.db import PostgresRepository, engine_for
+from vibecoding.domain import NEUTRAL_REFUSAL, ErrorCode, Principal, ServiceError
+from vibecoding.readiness import probe_database, probe_ragflow
+from vibecoding.security import AuthService, Repository, hash_token
+
+logger = logging.getLogger("vibecoding.request")
+bearer = HTTPBearer(auto_error=False)
+
+
+class StrictRequest(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid", hide_input_in_errors=True)
+
+
+class ChatRequest(StrictRequest):
+    question: str = Field(min_length=1, max_length=4000, repr=False)
+
+    @field_validator("question")
+    @classmethod
+    def canonical_question(cls, value: str) -> str:
+        if any(
+            unicodedata.category(char) in {"Cc", "Cf"} and char not in "\r\n\t" for char in value
+        ):
+            raise ValueError("unsupported control character")
+        if not value.strip():
+            raise ValueError("empty question")
+        return unicodedata.normalize("NFC", value)
+
+
+class LoginRequest(StrictRequest):
+    username: str = Field(pattern=r"^[a-zA-Z0-9_-]{1,64}$")
+    password: str = Field(min_length=1, max_length=256, repr=False)
+
+
+class ErrorResponse(BaseModel):
+    request_id: UUID
+    status: Literal["error"]
+    code: ErrorCode
+    message: str
+
+
+@dataclass(frozen=True)
+class Access:
+    repo: Repository
+    principal: Principal
+    token_hash: str = field(repr=False)
+
+
+_ERROR_DETAILS = {
+    ErrorCode.AUTH_REQUIRED: (401, "Phiên đăng nhập không hợp lệ."),
+    ErrorCode.INVALID_REQUEST: (422, "Dữ liệu yêu cầu không hợp lệ."),
+    ErrorCode.NOT_FOUND: (404, NEUTRAL_REFUSAL),
+    ErrorCode.RATE_LIMITED: (429, "Vui lòng thử lại sau."),
+    ErrorCode.TIMEOUT: (504, "Yêu cầu đã hết thời gian xử lý."),
+    ErrorCode.UNAVAILABLE: (503, "Dịch vụ hiện chưa sẵn sàng."),
+}
+
+
+def _error(request: Request, code: ErrorCode) -> JSONResponse:
+    public_code = code if code in _ERROR_DETAILS else ErrorCode.UNAVAILABLE
+    status, message = _ERROR_DETAILS[public_code]
+    request.state.outcome = code
+    return JSONResponse(
+        ErrorResponse(
+            request_id=request.state.request_id, status="error", code=public_code, message=message
+        ).model_dump(mode="json"),
+        status_code=status,
+        headers={"WWW-Authenticate": "Bearer"} if status == 401 else None,
+    )
+
+
+def create_app(
+    settings: Settings | None = None,
+    *,
+    repository: Repository | None = None,
+    pipeline: FixturePipeline | None = None,
+) -> FastAPI:
+    config = settings if settings is not None else Settings()
+    if (repository is not None or pipeline is not None) and (
+        config.app_env != "test" or config.live_enabled
+    ):
+        raise ValueError("injected fixtures require offline APP_ENV=test")
+    if pipeline is not None and repository is None:
+        raise ValueError("fixture pipeline requires a fixture repository")
+    engine = engine_for(config) if config.database_url and repository is None else None
+    sessions = async_sessionmaker(engine, expire_on_commit=False) if engine is not None else None
+    repo = (
+        repository
+        if repository is not None
+        else (PostgresRepository(sessions, config.policy_as_of) if sessions is not None else None)
+    )
+    auth = AuthService(repo, config.session_ttl_seconds) if repo is not None else None
+    slots = asyncio.Semaphore(config.max_concurrency)
+
+    @asynccontextmanager
+    async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+        try:
+            yield
+        finally:
+            if engine is not None:
+                await engine.dispose()
+
+    app = FastAPI(
+        title="VibeCoding Policy RAG",
+        version="0.1.0",
+        lifespan=lifespan,
+        docs_url=None,
+        redoc_url=None,
+        redirect_slashes=False,
+        responses={status: {"model": ErrorResponse} for status, _ in _ERROR_DETAILS.values()},
+    )
+
+    @app.middleware("http")
+    async def guard_request(
+        request: Request,
+        call_next: Callable[[Request], Awaitable[Response]],
+    ) -> Response:
+        request.state.request_id = uuid4()
+        request.state.outcome = "ok"
+        start = monotonic()
+        try:
+            if request.url.path in {"/health", "/ready"}:
+                response = await call_next(request)
+            else:
+                async with asyncio.timeout(config.request_timeout_seconds):
+                    async with slots:
+                        response = await call_next(request)
+        except TimeoutError:
+            response = _error(request, ErrorCode.TIMEOUT)
+        except Exception:
+            # Exceptions can embed SQL parameters, paths, or remote bodies.
+            response = _error(request, ErrorCode.UNAVAILABLE)
+        response.headers["X-Request-ID"] = str(request.state.request_id)
+        response.headers["Cache-Control"] = "no-store"
+        logger.info(
+            "request_id=%s status=%d outcome=%s elapsed_ms=%d",
+            request.state.request_id,
+            response.status_code,
+            request.state.outcome,
+            (monotonic() - start) * 1000,
+        )
+        return response
+
+    @app.exception_handler(ServiceError)
+    async def service_error(request: Request, exc: ServiceError) -> JSONResponse:
+        return _error(request, exc.code)
+
+    @app.exception_handler(RequestValidationError)
+    async def validation_error(request: Request, _: RequestValidationError) -> JSONResponse:
+        return _error(request, ErrorCode.INVALID_REQUEST)
+
+    @app.exception_handler(HTTPException)
+    async def http_error(request: Request, exc: HTTPException) -> JSONResponse:
+        if exc.status_code == 404:
+            return _error(request, ErrorCode.NOT_FOUND)
+        if exc.status_code == 405:
+            response = _error(request, ErrorCode.INVALID_REQUEST)
+            response.status_code = 405
+            if exc.headers and "Allow" in exc.headers:
+                response.headers["Allow"] = exc.headers["Allow"]
+            return response
+        return _error(request, ErrorCode.INVALID_REQUEST)
+
+    async def request_repository() -> AsyncIterator[Repository | None]:
+        if sessions is None:
+            yield repository
+        else:
+            async with sessions() as session:
+                yield PostgresRepository(sessions, config.policy_as_of, session=session)
+
+    async def require_access(
+        credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)],
+        request_repo: Annotated[Repository | None, Depends(request_repository)],
+    ) -> Access:
+        if credentials is None or not re.fullmatch(r"[a-zA-Z0-9_-]{43}", credentials.credentials):
+            raise ServiceError(ErrorCode.AUTH_REQUIRED)
+        if request_repo is None:
+            raise ServiceError(ErrorCode.UNAVAILABLE)
+        token_hash = hash_token(credentials.credentials)
+        principal = await request_repo.principal(token_hash)
+        if principal is None or not principal.active:
+            raise ServiceError(ErrorCode.AUTH_REQUIRED)
+        return Access(request_repo, principal, token_hash)
+
+    @app.get("/health")
+    async def health() -> dict[str, str]:
+        return {"status": "ok"}
+
+    @app.get("/ready")
+    async def ready(request: Request) -> JSONResponse:
+        if pipeline is not None:
+            return JSONResponse({"status": "fixture_only"})
+        if config.live_enabled:
+            db_status = ragflow_status = "FAIL_READINESS_DEADLINE"
+            try:
+                async with asyncio.timeout(config.request_timeout_seconds):
+                    db_status, ragflow_status = await asyncio.gather(
+                        probe_database(config, engine), probe_ragflow(config)
+                    )
+            except TimeoutError:
+                pass
+            # The live generation adapter is not wired into this application.
+            logger.debug(
+                "request_id=%s db=%s ragflow=%s generation=NOT_CONFIGURED",
+                request.state.request_id,
+                db_status,
+                ragflow_status,
+            )
+            return _error(request, ErrorCode.UNAVAILABLE)
+        if await probe_database(config, engine) == "PASS":
+            return JSONResponse({"status": "ready", "profile": "offline"})
+        return _error(request, ErrorCode.UNAVAILABLE)
+
+    @app.post("/api/v1/auth/login")
+    async def login(
+        body: LoginRequest, request_repo: Annotated[Repository | None, Depends(request_repository)]
+    ) -> dict[str, str]:
+        if auth is None or request_repo is None:
+            raise ServiceError(ErrorCode.UNAVAILABLE)
+        session = await auth.login(body.username, body.password, repository=request_repo)
+        return {
+            "access_token": session.token,
+            "token_type": "bearer",
+            "expires_at": session.expires_at.isoformat(),
+        }
+
+    @app.get("/api/v1/auth/me")
+    async def me(access: Annotated[Access, Depends(require_access)]) -> dict[str, str]:
+        return {"user_id": str(access.principal.user_id), "persona_id": access.principal.persona_id}
+
+    @app.post("/api/v1/auth/logout", status_code=204)
+    async def logout(access: Annotated[Access, Depends(require_access)]) -> Response:
+        await access.repo.revoke(access.token_hash)
+        return Response(status_code=204)
+
+    @app.get("/api/v1/documents")
+    async def documents(access: Annotated[Access, Depends(require_access)]) -> list[dict[str, str]]:
+        scope = await access.repo.scope(access.token_hash, access.principal)
+        if await access.repo.principal(access.token_hash) != access.principal:
+            raise ServiceError(ErrorCode.AUTH_REQUIRED)
+        if await access.repo.scope(access.token_hash, access.principal) != scope:
+            raise ServiceError(ErrorCode.STALE_SCOPE)
+        return (
+            [
+                {"doc_id": item.logical_id, "version_id": str(item.version_id)}
+                for item in scope.mappings
+            ]
+            if scope
+            else []
+        )
+
+    @app.get("/api/v1/documents/{doc_id}/source")
+    async def document_source(
+        doc_id: str, access: Annotated[Access, Depends(require_access)]
+    ) -> None:
+        scope = await access.repo.scope(access.token_hash, access.principal)
+        if scope is None or not any(item.logical_id == doc_id for item in scope.mappings):
+            raise ServiceError(ErrorCode.NOT_FOUND)
+        raise ServiceError(ErrorCode.UNAVAILABLE)
+
+    @app.post("/api/v1/chat")
+    async def chat(
+        request: Request,
+        body: ChatRequest,
+        access: Annotated[Access, Depends(require_access)],
+    ) -> ChatReply:
+        if pipeline is None:
+            raise ServiceError(ErrorCode.UNAVAILABLE)
+        async with asyncio.timeout(pipeline.budget.timeout_seconds):
+            return await pipeline.answer(
+                access.repo,
+                access.token_hash,
+                access.principal,
+                body.question,
+                request.state.request_id,
+                config.profile_id,
+            )
+
+    return app
