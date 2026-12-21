@@ -31,4 +31,8 @@ __pycache__/
 *gold*.json
 *gold*.jsonl
 **/holdout/*
-!evaluation/holdout/README.md
+
+# Local project context and rules
+*.[mM][dD]
+*.[mM][aA][rR][kK][dD][oO][wW][nN]
+/docs/source/
