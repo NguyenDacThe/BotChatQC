@@ -4,9 +4,9 @@ import json
 
 from pydantic import ValidationError
 
-from vibecoding.config import Settings
-from vibecoding.db import engine_for
-from vibecoding.readiness import probe_database, probe_ragflow
+from minhan.config import Settings
+from minhan.db import engine_for
+from minhan.readiness import probe_database, probe_ragflow
 
 
 async def live_probes(settings: Settings) -> tuple[str, str]:

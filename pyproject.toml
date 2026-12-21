@@ -1,5 +1,5 @@
 [project]
-name = "vibecoding-policy-rag"
+name = "minhan-policy-rag"
 version = "0.1.0"
 requires-python = ">=3.11,<3.12"
 dependencies = [
@@ -51,3 +51,6 @@ ignore = ["B008", "E501"]
 python_version = "3.11"
 strict = true
 files = ["src", "scripts", "tests", "alembic"]
+
+[tool.setuptools.package-data]
+minhan = ["personas.csv"]

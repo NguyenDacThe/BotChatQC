@@ -3,7 +3,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from uuid import UUID, uuid4
 
-from vibecoding.domain import (
+from minhan.domain import (
     AclRule,
     AuthorizedScope,
     Document,
@@ -14,19 +14,19 @@ from vibecoding.domain import (
     ScopeEntry,
     build_scope,
 )
-from vibecoding.llm import Budget, Candidate, Verification
-from vibecoding.security import Account, hash_password
+from minhan.llm import Budget, Candidate, Verification
+from minhan.security import Account, hash_password
 
 AS_OF = date(2026, 12, 19)
 QUESTION = "Điều kiện kiểm thử là gì?"
 EXCERPT = "Kết quả tổng hợp là đạt khi đủ 2 bước."
-USER = Principal(UUID(int=1), "HR_EMP")
+USER = Principal(UUID(int=1), "P-01")
 PASSWORD = "synthetic-test-password"
 TOKEN = "a" * 43
 
 
 def record(
-    doc: str = "SYN-01", *, principal: Principal = USER, bucket: str = "vc-all"
+    doc: str = "SYN-01", *, principal: Principal = USER, bucket: str = "G-ALL"
 ) -> ScopeEntry:
     version = uuid4()
     return ScopeEntry(

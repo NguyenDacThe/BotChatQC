@@ -15,6 +15,8 @@ from typing import Any
 import httpx
 from dotenv import dotenv_values
 
+from minhan.domain import ServiceError
+from minhan.ragflow import check_envelope, read_json
 from scripts.phase0_api import (
     ARTIFACTS,
     CHAT_MODEL,
@@ -30,8 +32,6 @@ from scripts.phase0_api import (
     reserve_once,
     save_report,
 )
-from vibecoding.domain import ServiceError
-from vibecoding.ragflow import check_envelope, read_json
 
 OPERATOR = "botchatqc-operator@vibecoding.test"
 INSTANCE = "vc-phase0"

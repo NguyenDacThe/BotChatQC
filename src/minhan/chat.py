@@ -3,7 +3,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, ValidationError
 
-from vibecoding.domain import (
+from minhan.domain import (
     NEUTRAL_REFUSAL,
     AnswerStatus,
     AuthorizedScope,
@@ -12,8 +12,8 @@ from vibecoding.domain import (
     RetrievalPort,
     ServiceError,
 )
-from vibecoding.llm import Budget, Candidate, ModelPort, VerifierPort
-from vibecoding.security import Repository
+from minhan.llm import Budget, Candidate, ModelPort, VerifierPort
+from minhan.security import Repository
 
 
 class Citation(BaseModel):

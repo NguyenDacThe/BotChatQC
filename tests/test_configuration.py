@@ -8,11 +8,11 @@ import httpx
 import pytest
 from pydantic import SecretStr, ValidationError
 
+from minhan.config import IsolatedSettings, Settings, isolated_test_database
+from minhan.main import create_app
+from minhan.security import Account
 from tests.conftest import OfflineNetworkError
 from tests.helpers import FixtureRepo
-from vibecoding.config import IsolatedSettings, Settings, isolated_test_database
-from vibecoding.main import create_app
-from vibecoding.security import Account
 
 pytestmark = pytest.mark.security
 
@@ -118,8 +118,8 @@ async def test_live_readiness_probes_local_dependencies_without_generation(
         seen.add("ragflow")
         return "PASS"
 
-    monkeypatch.setattr("vibecoding.main.probe_database", database)
-    monkeypatch.setattr("vibecoding.main.probe_ragflow", ragflow)
+    monkeypatch.setattr("minhan.main.probe_database", database)
+    monkeypatch.setattr("minhan.main.probe_ragflow", ragflow)
     settings = IsolatedSettings(
         live_enabled=True,
         database_url=SecretStr("postgresql+asyncpg://fixture@127.0.0.1:55432/vibecoding"),
@@ -152,7 +152,7 @@ async def test_runtime_failure_response_and_logs_are_sanitized(
             raise RuntimeError(canary)
 
     app = create_app(IsolatedSettings(app_env="test"), repository=FailingRepo())
-    with caplog.at_level(logging.INFO, logger="vibecoding.request"):
+    with caplog.at_level(logging.INFO, logger="minhan.request"):
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app),
             base_url="http://test",

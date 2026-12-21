@@ -10,7 +10,7 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-from vibecoding.config import TEST_DATABASE_NAME
+from minhan.config import TEST_DATABASE_NAME
 
 
 @dataclass(frozen=True)
@@ -77,11 +77,11 @@ def run(action: str, target: Target) -> int:
     if action == "test":
         env["TEST_DATABASE_URL"] = dsn
         env["VC_REQUIRE_TEST_DB"] = "1"
-        command = ["pytest", "-m", "not live", "--junitxml=artifacts/local/phase1/offline.xml"]
-        Path("artifacts/local/phase1").mkdir(parents=True, exist_ok=True)
+        command = ["pytest", "-m", "not live", "--junitxml=artifacts/local/minhan-v2/offline.xml"]
+        Path("artifacts/local/minhan-v2").mkdir(parents=True, exist_ok=True)
     else:
         env["DATABASE_URL"] = dsn
-        command = ["alembic", "upgrade", "head"] if action == "migrate" else ["vibecoding"]
+        command = ["alembic", "upgrade", "head"] if action == "migrate" else ["minhan"]
     return subprocess.run(  # noqa: S603
         [sys.executable, "-m", *command],
         env=env,

@@ -6,8 +6,8 @@ from typing import Annotated, Any, Literal
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from vibecoding.config import RAGFLOW_TAG, Settings
-from vibecoding.domain import AuthorizedScope, ErrorCode, Evidence, ProviderError, ServiceError
+from minhan.config import RAGFLOW_TAG, Settings
+from minhan.domain import AuthorizedScope, ErrorCode, Evidence, ProviderError, ServiceError
 
 ID = Annotated[str, Field(min_length=1, max_length=128, pattern=r"^[a-zA-Z0-9_-]+$")]
 Score = Annotated[float, Field(allow_inf_nan=False)]
@@ -119,6 +119,7 @@ def validate_response(body: Any, scope: AuthorizedScope) -> tuple[Evidence, ...]
         if (
             mapping is None
             or chunk.id in seen
+            or (mapping.logical_id.startswith("TL-") and chunk.document_metadata is None)
             or not chunk.content.strip()
             or (
                 chunk.document_keyword is not None and chunk.document_keyword != mapping.source_name

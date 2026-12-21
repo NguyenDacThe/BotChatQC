@@ -544,7 +544,7 @@ wheels = [
 ]
 
 [[package]]
-name = "vibecoding-policy-rag"
+name = "minhan-policy-rag"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [

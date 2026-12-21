@@ -3,9 +3,9 @@ import asyncio
 
 import httpx
 
-from vibecoding.config import IsolatedSettings
-from vibecoding.evaluation import SmokeCase, SmokeReport
-from vibecoding.main import create_app
+from minhan.config import IsolatedSettings
+from minhan.evaluation import SmokeCase, SmokeReport
+from minhan.main import create_app
 
 
 async def smoke() -> SmokeReport:

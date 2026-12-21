@@ -17,14 +17,14 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy.ext.asyncio import async_sessionmaker
 from starlette.exceptions import HTTPException
 
-from vibecoding.chat import ChatReply, FixturePipeline
-from vibecoding.config import Settings
-from vibecoding.db import PostgresRepository, engine_for
-from vibecoding.domain import NEUTRAL_REFUSAL, ErrorCode, Principal, ServiceError
-from vibecoding.readiness import probe_database, probe_ragflow
-from vibecoding.security import AuthService, Repository, hash_token
+from minhan.chat import ChatReply, FixturePipeline
+from minhan.config import Settings
+from minhan.db import PostgresRepository, engine_for
+from minhan.domain import NEUTRAL_REFUSAL, PERSONAS, ErrorCode, Persona, Principal, ServiceError
+from minhan.readiness import probe_database, probe_ragflow
+from minhan.security import AuthService, Repository, hash_token
 
-logger = logging.getLogger("vibecoding.request")
+logger = logging.getLogger("minhan.request")
 bearer = HTTPBearer(auto_error=False)
 
 
@@ -50,6 +50,11 @@ class ChatRequest(StrictRequest):
 class LoginRequest(StrictRequest):
     username: str = Field(pattern=r"^[a-zA-Z0-9_-]{1,64}$")
     password: str = Field(min_length=1, max_length=256, repr=False)
+
+
+class IdentityResponse(BaseModel):
+    user_id: UUID
+    persona_id: Persona
 
 
 class ErrorResponse(BaseModel):
@@ -121,7 +126,7 @@ def create_app(
                 await engine.dispose()
 
     app = FastAPI(
-        title="VibeCoding Policy RAG",
+        title="Minh An Policy RAG",
         version="0.1.0",
         lifespan=lifespan,
         docs_url=None,
@@ -198,7 +203,7 @@ def create_app(
             raise ServiceError(ErrorCode.UNAVAILABLE)
         token_hash = hash_token(credentials.credentials)
         principal = await request_repo.principal(token_hash)
-        if principal is None or not principal.active:
+        if principal is None or not principal.active or principal.persona_id not in PERSONAS:
             raise ServiceError(ErrorCode.AUTH_REQUIRED)
         return Access(request_repo, principal, token_hash)
 
@@ -244,7 +249,7 @@ def create_app(
             "expires_at": session.expires_at.isoformat(),
         }
 
-    @app.get("/api/v1/auth/me")
+    @app.get("/api/v1/auth/me", response_model=IdentityResponse)
     async def me(access: Annotated[Access, Depends(require_access)]) -> dict[str, str]:
         return {"user_id": str(access.principal.user_id), "persona_id": access.principal.persona_id}
 

@@ -12,9 +12,9 @@ from typing import Any, cast
 import httpx
 from dotenv import dotenv_values
 
-from vibecoding.config import http_url
-from vibecoding.domain import ErrorCode, ServiceError
-from vibecoding.ragflow import HEALTH_COMPONENTS, check_health, read_json
+from minhan.config import http_url
+from minhan.domain import ErrorCode, ServiceError
+from minhan.ragflow import HEALTH_COMPONENTS, check_health, read_json
 
 ARTIFACTS = Path("artifacts/local/phase0")
 OPENAI_BASE_URL = "https://api.openai.com/v1"

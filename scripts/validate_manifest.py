@@ -4,8 +4,8 @@ from pathlib import Path
 
 from pydantic import ValidationError
 
-from vibecoding.config import Settings
-from vibecoding.manifest import ManifestError, validate
+from minhan.config import Settings
+from minhan.manifest import ManifestError, validate
 
 
 def main() -> int:
@@ -13,6 +13,11 @@ def main() -> int:
     parser.add_argument("--root", type=Path)
     parser.add_argument(
         "--dry-run", action="store_true", help="Validation always runs in dry-run mode."
+    )
+    parser.add_argument(
+        "--emit-acl",
+        action="store_true",
+        help="Print local staging ACL JSON only. Never publish or ingest.",
     )
     args = parser.parse_args()
     try:
@@ -24,11 +29,27 @@ def main() -> int:
     except ValidationError:
         print('{"status":"BLOCKED","code":"invalid_settings"}')
         return 2
+    if args.emit_acl:
+        print(
+            json.dumps(
+                {
+                    "corpus": corpus.input_sha256,
+                    "activation_default": "deny",
+                    "records": {
+                        d.record_id: {"group": d.bucket, "allow": sorted(d.allowed)}
+                        for d in corpus.documents
+                    },
+                },
+                sort_keys=True,
+            )
+        )
+        return 0
     print(
         json.dumps(
             {
                 "status": "PASS",
                 "documents": len(corpus.documents),
+                "logical": len({d.doc_id for d in corpus.documents}),
                 "pairs": corpus.allow + corpus.deny,
                 "allow": corpus.allow,
                 "deny": corpus.deny,

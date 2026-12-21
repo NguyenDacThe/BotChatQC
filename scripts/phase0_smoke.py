@@ -11,6 +11,7 @@ from typing import Any, cast
 
 import httpx
 
+from minhan.domain import ServiceError
 from scripts.phase0_api import (
     ARTIFACTS,
     DATASETS_PATH,
@@ -25,7 +26,6 @@ from scripts.phase0_api import (
     save_report,
 )
 from scripts.phase0_operator import NATIVE_EMBED_RESERVE, PROVIDER_RESERVE, object_request
-from vibecoding.domain import ServiceError
 
 SMOKE_RESERVE = Decimal("0.004")
 CONTRACT_RETEST_RESERVE = Decimal("0.001")

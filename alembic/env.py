@@ -4,8 +4,8 @@ from typing import cast
 from sqlalchemy.engine import Connection
 
 from alembic import context
-from vibecoding.config import Settings
-from vibecoding.db import engine_for, metadata
+from minhan.config import Settings
+from minhan.db import engine_for, metadata
 
 
 def migrate(connection: Connection) -> None:

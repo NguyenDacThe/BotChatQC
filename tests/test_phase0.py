@@ -4,6 +4,8 @@ from decimal import Decimal
 import httpx
 import pytest
 
+from minhan.domain import ErrorCode, ServiceError
+from minhan.ragflow import HEALTH_COMPONENTS, check_health
 from scripts.phase0_api import (
     CHAT_MODEL,
     EMBEDDING_MODEL,
@@ -14,8 +16,6 @@ from scripts.phase0_api import (
     read_openai_config,
 )
 from scripts.phase0_smoke import FIXTURES, Indexed, retrieve, verify_raw
-from vibecoding.domain import ErrorCode, ServiceError
-from vibecoding.ragflow import HEALTH_COMPONENTS, check_health
 
 pytestmark = pytest.mark.contract
 

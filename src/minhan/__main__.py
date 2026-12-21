@@ -4,15 +4,15 @@ from time import gmtime
 import uvicorn
 from pydantic import ValidationError
 
-from vibecoding.config import Settings
-from vibecoding.main import create_app
+from minhan.config import Settings
+from minhan.main import create_app
 
 if __name__ == "__main__":
     try:
         settings = Settings()
     except ValidationError:
         raise SystemExit("BLOCKED: invalid application settings") from None
-    request_logger = logging.getLogger("vibecoding.request")
+    request_logger = logging.getLogger("minhan.request")
     request_logger.setLevel(settings.log_level)
     handler = logging.StreamHandler()
     formatter = logging.Formatter(

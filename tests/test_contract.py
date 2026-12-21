@@ -4,10 +4,10 @@ from typing import cast
 import httpx
 import pytest
 
+from minhan.config import IsolatedSettings
+from minhan.domain import AuthorizedScope, ErrorCode, ServiceError
+from minhan.ragflow import RAGFlowGateway
 from tests.helpers import QUESTION, chunk, permitted
-from vibecoding.config import IsolatedSettings
-from vibecoding.domain import AuthorizedScope, ErrorCode, ServiceError
-from vibecoding.ragflow import RAGFlowGateway
 
 pytestmark = pytest.mark.contract
 

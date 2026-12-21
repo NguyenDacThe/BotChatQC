@@ -4,7 +4,7 @@ from typing import Protocol, Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from vibecoding.domain import AnswerStatus, ErrorCode, Evidence, ServiceError
+from minhan.domain import AnswerStatus, ErrorCode, Evidence, ServiceError
 
 
 @dataclass(frozen=True)

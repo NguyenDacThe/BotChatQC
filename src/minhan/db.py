@@ -35,8 +35,8 @@ from sqlalchemy.ext.asyncio import (
 )
 from sqlalchemy.sql.elements import ColumnElement
 
-from vibecoding.config import Settings
-from vibecoding.domain import (
+from minhan.config import Settings
+from minhan.domain import (
     BUCKETS,
     PERSONAS,
     AclRule,
@@ -48,9 +48,9 @@ from vibecoding.domain import (
     ScopeEntry,
     build_scope,
 )
-from vibecoding.security import Account
+from minhan.security import Account
 
-SCHEMA_REVISION = "0002_phase1"
+SCHEMA_REVISION = "0003_minhan"
 metadata = MetaData(
     naming_convention={
         "ix": "ix_%(table_name)s_%(column_0_name)s",
@@ -122,9 +122,10 @@ documents = Table(
         name="fk_documents_current_version",
     ),
     CheckConstraint("NOT active OR current_version_id IS NOT NULL", name="current_version"),
-    _enum("department", ("HR", "FIN", "IT", "COMMON")),
+    _enum("department", ("NS", "TC", "IT", "BGD", "COMMON")),
     _enum("kind", ("PUBLIC_LAW", "SYNTHETIC_INTERNAL")),
     _enum("bucket", tuple(BUCKETS)),
+    CheckConstraint("NOT active OR bucket <> 'G-LOCK'", name="locked"),
 )
 versions = Table(
     "document_versions",
@@ -136,7 +137,21 @@ versions = Table(
     Column("config_fingerprint", String(64), nullable=False),
     Column("parser_fingerprint", String(64)),
     Column("embedding_fingerprint", String(64)),
-    Column("effective_from", Date, nullable=False),
+    Column("version_label", String(24), nullable=False),
+    Column("effective_status", String(24), nullable=False),
+    Column("effective_from", Date),
+    UniqueConstraint("logical_id", "version_label", name="uq_document_versions_label"),
+    CheckConstraint(
+        "NOT active OR (effective_status='CURRENT' AND effective_from IS NOT NULL AND effective_to IS NULL)",
+        name="publication",
+    ),
+    CheckConstraint(
+        """(effective_status='CURRENT' AND effective_from IS NOT NULL AND effective_to IS NULL AND version_label IN ('1.0','2.0'))
+        OR (effective_status='EXPIRED' AND version_label='1.0' AND effective_from IS NOT NULL AND effective_to IS NOT NULL)
+        OR (effective_status='LOCKED_DRAFT' AND version_label='0.1' AND effective_from IS NULL)
+        OR (effective_status='LEGAL_REVIEW_REQUIRED' AND version_label='original')""",
+        name="status",
+    ),
     Column("effective_to", Date),
     Column("active", Boolean, nullable=False, server_default=false()),
     UniqueConstraint("logical_id", "version_id", name="uq_document_versions_logical_version"),
@@ -178,6 +193,7 @@ mappings = Table(
         name="ids",
     ),
     _enum("bucket", tuple(BUCKETS)),
+    CheckConstraint("NOT active OR bucket <> 'G-LOCK'", name="locked"),
 )
 policy = Table(
     "policy_state",
@@ -450,6 +466,10 @@ class PostgresRepository:
                 users.c.user_id == principal.user_id,
                 users.c.persona_id == principal.persona_id,
                 policy.c.as_of == self.as_of,
+                versions.c.effective_status == "CURRENT",
+                versions.c.effective_from.is_not(None),
+                versions.c.config_fingerprint == policy.c.corpus_version,
+                documents.c.kind == "SYNTHETIC_INTERNAL",
                 acl.c.epoch == policy.c.epoch,
                 acl.c.allowed.is_(True),
             )

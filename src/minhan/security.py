@@ -8,7 +8,7 @@ from typing import Protocol
 from argon2 import PasswordHasher
 from argon2.exceptions import InvalidHashError, VerificationError
 
-from vibecoding.domain import AuthorizedScope, ErrorCode, Principal, ServiceError
+from minhan.domain import PERSONAS, AuthorizedScope, ErrorCode, Principal, ServiceError
 
 _PASSWORD_HASHER = PasswordHasher()
 
@@ -61,7 +61,12 @@ class AuthService:
         account = await repo.account(username)
         password_hash = account.password_hash if account else self.dummy_hash
         valid = await asyncio.to_thread(_verify, password, password_hash)
-        if not valid or account is None or not account.principal.active:
+        if (
+            not valid
+            or account is None
+            or not account.principal.active
+            or account.principal.persona_id not in PERSONAS
+        ):
             raise ServiceError(ErrorCode.AUTH_REQUIRED)
         token = secrets.token_urlsafe(32)
         expires_at = datetime.now(UTC) + timedelta(seconds=self.ttl)

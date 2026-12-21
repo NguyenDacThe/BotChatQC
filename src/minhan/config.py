@@ -11,7 +11,7 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.exc import ArgumentError
 
 RAGFLOW_TAG = "v1.1.0"
-DEFAULT_DATASET = Path("data/local/VibeCoding_Dataset_48_Tai_lieu_v1")
+DEFAULT_DATASET = Path("data/local/MinhAn_Dataset_v2")
 TEST_DATABASE_NAME = "vibecoding_test"
 MODEL_ID = r"^[a-zA-Z0-9][a-zA-Z0-9_./:-]{0,127}$"
 
@@ -111,7 +111,7 @@ class Settings(BaseSettings):
     max_completion_tokens: int = Field(default=800, ge=1, le=4096)
     hard_budget_usd: Decimal = Field(default=Decimal("0"), ge=0, allow_inf_nan=False)
     session_ttl_seconds: int = Field(default=1800, ge=60, le=3600)
-    profile_id: str = Field(default="p1-offline", pattern=r"^[a-zA-Z0-9_-]{1,40}$")
+    profile_id: str = Field(default="minhan-v2-offline", pattern=r"^[a-zA-Z0-9_-]{1,40}$")
     policy_as_of: date = date(2026, 12, 19)
 
     @model_validator(mode="after")

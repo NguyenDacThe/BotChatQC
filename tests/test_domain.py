@@ -5,12 +5,12 @@ from pathlib import Path
 import pytest
 from pydantic import SecretStr, ValidationError
 
+from minhan.config import IsolatedSettings
+from minhan.domain import AuthorizedScope, ServiceError, build_scope
+from minhan.llm import Candidate
+from minhan.main import ChatRequest, create_app
+from minhan.manifest import ManifestError, check_source, validate
 from tests.helpers import AS_OF, USER, record
-from vibecoding.config import IsolatedSettings
-from vibecoding.domain import AuthorizedScope, ServiceError, build_scope
-from vibecoding.llm import Candidate
-from vibecoding.main import ChatRequest, create_app
-from vibecoding.manifest import ManifestError, check_source, validate
 
 pytestmark = pytest.mark.unit
 
@@ -82,7 +82,7 @@ def test_acl_default_deny(reason: str) -> None:
         "missing_rule": replace(entry, rule=None),
         "deny": replace(entry, rule=replace(rule, allowed=False)),
         "old_epoch": replace(entry, rule=replace(rule, epoch=0)),
-        "other_persona": replace(entry, rule=replace(rule, persona_id="DIRECTOR")),
+        "other_persona": replace(entry, rule=replace(rule, persona_id="P-07")),
         "wrong_rule_doc": replace(entry, rule=replace(rule, logical_id="SYN-02")),
         "missing_map": replace(entry, mapping=None),
         "inactive_map": replace(entry, mapping=replace(mapping, active=False)),
@@ -90,7 +90,7 @@ def test_acl_default_deny(reason: str) -> None:
         "wrong_mapping_doc": replace(entry, mapping=replace(mapping, logical_id="SYN-02")),
         "blank_dataset": replace(entry, mapping=replace(mapping, dataset_id=" ")),
         "blank_doc": replace(entry, mapping=replace(mapping, document_id=" ")),
-        "wrong_bucket": replace(entry, mapping=replace(mapping, bucket="vc-director")),
+        "wrong_bucket": replace(entry, mapping=replace(mapping, bucket="G-BGD")),
     }
     assert build_scope(USER, 1, AS_OF, (replacements[reason],)) is None
 
@@ -102,7 +102,7 @@ def test_scope_requires_principal_ids_and_explicit_mapping() -> None:
     assert build_scope(replace(USER, persona_id="unknown"), 1, AS_OF, (entry,)) is None
     assert build_scope(USER, 0, AS_OF, (entry,)) is None
     assert build_scope(USER, 1, AS_OF, ()) is None
-    assert build_scope(USER, 1, AS_OF, (record(bucket="vc-director"),)) is None
+    assert build_scope(USER, 1, AS_OF, (record(bucket="G-BGD"),)) is None
     with pytest.raises(ServiceError):
         AuthorizedScope(USER, 1, AS_OF, ())
     with pytest.raises(ServiceError):
@@ -154,6 +154,13 @@ def test_local_sensitive_paths_are_ignored() -> None:
         "vendor/ragflow/private",
         "artifacts/local/test_accounts.csv",
         "evaluation/holdout/cases.jsonl",
+        "evaluation/holdout/README.md",
+        "AGENTS.md",
+        "docs/PLAN_DEV.md",
+        "docs/source/mentor.docx",
+        ".bootstrap/context/AGENTS.md",
+        "future/notes.MD",
+        "future/rules.markdown",
         "evaluation/dev/draft_gold.csv",
     ]
     result = subprocess.run(  # noqa: S603
@@ -161,6 +168,6 @@ def test_local_sensitive_paths_are_ignored() -> None:
     )
     assert set(result.stdout.splitlines()) == set(paths)
     example = subprocess.run(  # noqa: S603
-        [git, "check-ignore", "--", ".env.example", "evaluation/holdout/README.md"], check=False
+        [git, "check-ignore", "--", ".env.example", "src/minhan/personas.csv"], check=False
     )
     assert example.returncode == 1

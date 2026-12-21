@@ -3,7 +3,7 @@ import asyncio
 import json
 import secrets
 import sys
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 from uuid import uuid4
 
@@ -12,11 +12,58 @@ from sqlalchemy import insert, select, text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncEngine
 
-from vibecoding.config import Settings
-from vibecoding.db import acl, documents, engine_for, personas, policy, revision_matches, users
-from vibecoding.domain import PERSONAS
-from vibecoding.manifest import ManifestError, ValidatedCorpus, validate
-from vibecoding.security import hash_password
+from minhan.config import Settings
+from minhan.db import (
+    acl,
+    documents,
+    engine_for,
+    personas,
+    policy,
+    revision_matches,
+    users,
+    versions,
+)
+from minhan.domain import BUCKETS, PERSONAS
+from minhan.manifest import ManifestError, ValidatedCorpus, validate
+from minhan.security import hash_password
+
+Catalog = dict[str, tuple[str, str, str, str | None, str]]
+Records = dict[tuple[str, str], tuple[str, str, str, date | None, date | None, str]]
+Decisions = dict[tuple[str, str], tuple[bool, int]]
+
+
+def plan_seed(corpus: ValidatedCorpus) -> tuple[Catalog, Records, Decisions]:
+    catalog = {
+        doc.doc_id: (doc.department, doc.kind, doc.title, doc.source_url, doc.bucket)
+        for doc in corpus.documents
+    }
+    if any(
+        d.bucket not in BUCKETS
+        or d.allowed != BUCKETS[d.bucket]
+        or catalog[d.doc_id] != (d.department, d.kind, d.title, d.source_url, d.bucket)
+        for d in corpus.documents
+    ):
+        raise ValueError("inconsistent_catalog")
+    # Excel end dates include the final calendar day. SQL uses [from,to).
+    records = {
+        (d.doc_id, d.version): (
+            d.sha256,
+            d.source.as_posix(),
+            corpus.input_sha256,
+            d.effective_from,
+            d.effective_to + timedelta(days=1) if d.effective_to else None,
+            d.status,
+        )
+        for d in corpus.documents
+    }
+    if len(records) != len(corpus.documents):
+        raise ValueError("duplicate_version")
+    decisions = {
+        (doc.doc_id, persona): (persona in doc.allowed, 1)
+        for doc in corpus.documents
+        for persona in PERSONAS
+    }
+    return catalog, records, decisions
 
 
 async def seed(
@@ -27,15 +74,7 @@ async def seed(
 ) -> None:
     if not await revision_matches(engine):
         raise ValueError("migration_required")
-    catalog = {
-        doc.doc_id: (doc.department, doc.kind, doc.title, doc.source_url, doc.bucket)
-        for doc in corpus.documents
-    }
-    decisions = {
-        (doc.doc_id, persona): (persona in doc.allowed, 1)
-        for doc in corpus.documents
-        for persona in PERSONAS
-    }
+    catalog, records, decisions = plan_seed(corpus)
     async with engine.begin() as conn:
         # Serialize import and account creation inside the isolated app DB.
         await conn.execute(text("LOCK TABLE policy_state IN EXCLUSIVE MODE"))
@@ -59,6 +98,23 @@ async def seed(
                         )
                     )
                     for doc_id, fields in catalog.items()
+                ],
+            )
+            await conn.execute(
+                insert(versions),
+                [
+                    dict(
+                        version_id=uuid4(),
+                        logical_id=doc,
+                        version_label=version,
+                        sha256=sha,
+                        source_relative_path=path,
+                        config_fingerprint=profile,
+                        effective_from=start,
+                        effective_to=end,
+                        effective_status=status,
+                    )
+                    for (doc, version), (sha, path, profile, start, end, status) in records.items()
                 ],
             )
             await conn.execute(
@@ -89,8 +145,20 @@ async def seed(
                 row.persona_id: (row.department, row.level)
                 for row in await conn.execute(select(personas))
             }
+            stored_records = {
+                (r.logical_id, r.version_label): (
+                    r.sha256,
+                    r.source_relative_path,
+                    r.config_fingerprint,
+                    r.effective_from,
+                    r.effective_to,
+                    r.effective_status,
+                )
+                for r in await conn.execute(select(versions))
+            }
             if (
-                state["epoch"] != 1
+                stored_records != records
+                or state["epoch"] != 1
                 or state["corpus_version"] != corpus.input_sha256
                 or state["as_of"] != as_of
                 or stored_catalog != catalog
@@ -129,7 +197,7 @@ async def _apply(
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Validate or stage v1 persona/document ACL metadata."
+        description="Validate or stage Minh An v2 persona/document ACL metadata."
     )
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--dry-run", action="store_true")
@@ -142,9 +210,10 @@ def main() -> int:
     try:
         settings = Settings()
         corpus = validate(args.root or settings.dataset_root)
+        _, records, decisions = plan_seed(corpus)
         accounts = (
             tuple(
-                (f"vc_test_{persona.lower()}", persona, secrets.token_urlsafe(24))
+                (f"ma_test_{persona.lower()}", persona, secrets.token_urlsafe(24))
                 for persona in PERSONAS
             )
             if args.create_accounts
@@ -167,6 +236,8 @@ def main() -> int:
                 "status": "PASS",
                 "mode": "apply" if args.apply else "dry-run",
                 "personas": len(PERSONAS),
+                "versions": len(records),
+                "logical_acl": len(decisions),
                 "allow": corpus.allow,
                 "deny": corpus.deny,
             }

@@ -3,10 +3,10 @@ import asyncio
 import httpx
 from sqlalchemy.ext.asyncio import AsyncEngine
 
-from vibecoding.config import Settings
-from vibecoding.db import revision_matches
-from vibecoding.domain import ServiceError
-from vibecoding.ragflow import check_health, read_json
+from minhan.config import Settings
+from minhan.db import revision_matches
+from minhan.domain import ServiceError
+from minhan.ragflow import check_health, read_json
 
 
 async def probe_database(settings: Settings, engine: AsyncEngine | None) -> str:

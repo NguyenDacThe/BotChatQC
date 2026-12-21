@@ -9,7 +9,7 @@ import pytest
 from pydantic import ValidationError
 from sqlalchemy.engine import make_url
 
-from vibecoding.config import Settings
+from minhan.config import Settings
 
 
 class OfflineNetworkError(AssertionError):
