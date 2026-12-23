@@ -9,6 +9,7 @@ from dataclasses import dataclass, replace
 from datetime import timedelta
 from pathlib import Path
 from time import monotonic
+from typing import Any
 from uuid import UUID, uuid5
 
 import httpx
@@ -28,9 +29,9 @@ from minhan.domain import (
     Principal,
     ServiceError,
 )
-from minhan.kb import EMBEDDING, clean, passages, plain, source
+from minhan.kb import EMBEDDING, clean, digest, passages, plain, source
 from minhan.manifest import ValidatedCorpus, ValidatedDocument, validate
-from minhan.ragflow import RAGFlowGateway, check_envelope, read_json
+from minhan.ragflow import RAGFlowGateway, check_envelope, document_pages, read_json
 from minhan.release import Release, select_versions, verify_provision
 from minhan.reserve import reserve
 from minhan.tables import Rate, aligned_rows
@@ -204,6 +205,8 @@ async def choose(s: Settings, question: str, choices: list[Passage]) -> list[int
 
     payload = encode(choices)
     while len((instructions + payload).encode()) + 128 > s.max_input_tokens:
+        if len(choices) == 1 and choices[0].evidence.mapping.provision_key:
+            return []
         if len(choices) < 2:
             raise ServiceError(ErrorCode.UNAVAILABLE)
         choices = choices[:-1]
@@ -306,15 +309,21 @@ class Runtime:
                 )
                 if response.status_code != 200 or response.json().get("id") != s.llm_model:
                     return False
+                api_key = s.ragflow_api_key.get_secret_value()
                 for ds in {f.dataset_id for f in self.release.files}:
-                    response = await client.get(
-                        f"{s.ragflow_base_url}/api/v1/datasets/{ds}/documents",
-                        params={"page_size": 50},
-                        headers={"Authorization": "Bearer " + s.ragflow_api_key.get_secret_value()},
-                    )
-                    body = await read_json(response, 1000000)
-                    check_envelope(body)
-                    records = {r["id"]: r for r in body["data"]["docs"]}
+
+                    async def fetch(page: int, dataset: str = ds) -> dict[str, Any]:
+                        response = await client.get(
+                            f"{s.ragflow_base_url}/api/v1/datasets/{dataset}/documents",
+                            params={"page_size": 50, "page": page},
+                            headers={"Authorization": "Bearer " + api_key},
+                        )
+                        body = await read_json(response, 1000000)
+                        check_envelope(body)
+                        data: dict[str, Any] = body["data"]
+                        return data
+
+                    records = {r["id"]: r for r in await document_pages(fetch)}
                     for f in self.release.files:
                         if f.dataset_id != ds:
                             continue
@@ -472,14 +481,22 @@ class Runtime:
                 )
             result.append(m)
         if not old:
-            for d in self.corpus.documents:
-                if d.record_id in self.release.laws and user.persona_id in d.allowed:
-                    f = files[d.record_id]
-                    result.append(
-                        Mapping(
-                            d.doc_id, f.version_id, f.dataset_id, f.document_id, d.bucket, f.name
+            catalog = {d.record_id: d for d in self.corpus.documents}
+            for f in self.release.files:
+                if f.law:
+                    d = catalog[f.record]
+                    if user.persona_id in d.allowed:
+                        result.append(
+                            Mapping(
+                                d.doc_id,
+                                f.version_id,
+                                f.dataset_id,
+                                f.document_id,
+                                d.bucket,
+                                f.name,
+                                provision_key=f.law.key,
+                            )
                         )
-                    )
         expanded = replace(scope, mappings=tuple(result)) if result else None
         if expanded:
             self.release.check_scope(expanded)
@@ -543,10 +560,20 @@ class Runtime:
             ):
                 raise ServiceError(ErrorCode.STALE_SCOPE)
             if d.kind == "PUBLIC_LAW":
-                review = self.release.laws[d.record_id]
-                if review.excerpt != e.excerpt or ATTACK.search(clean(e.excerpt)):
+                file = next(
+                    (f for f in self.release.files if f.document_id == e.mapping.document_id), None
+                )
+                if (
+                    not file
+                    or not file.law
+                    or file.law.key != e.mapping.provision_key
+                    or file.chunks.get(e.chunk_id) != digest(e.excerpt)
+                    or not file.complete()
+                    or not file.law.covers(d, repo.as_of)
+                    or ATTACK.search(clean(file.law.excerpt))
+                ):
                     raise ServiceError(ErrorCode.UNSAFE_RESPONSE)
-                return [Passage(e, review.locator, review.excerpt)]
+                return [Passage(e, file.law.locator, file.law.excerpt)]
             return options(e, await asyncio.to_thread(read_passages, self.settings, d))
 
         choices = []

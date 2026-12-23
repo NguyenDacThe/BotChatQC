@@ -1,14 +1,16 @@
-"""Stage exactly one operator-reviewed extract. Never publishes or reparses the original."""
+"""Stage a reviewed delta, or remove one from a candidate. No publication here."""
 
 import argparse
 import asyncio
 import hashlib
 import io
 import json
+import re
 from dataclasses import replace
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path, PurePosixPath
+from typing import Any
 from uuid import uuid4
 
 import httpx
@@ -28,10 +30,11 @@ from scripts.ingest import BASE, api, filename, identifier, inventory, poll, sav
 
 
 def validate_review(root: Path, d: ValidatedDocument, review: Provision, s: Settings) -> None:
-    if not review.covers(d, s.policy_as_of) or ATTACK.search(review.excerpt):
+    if not review.covers(d, s.policy_as_of) or ATTACK.search(" ".join(review.excerpt.split())):
         raise ValueError("invalid_review")
     pdf = PdfReader(io.BytesIO(source(s.dataset_root, d)))
-    if review.page > len(pdf.pages):
+    last = review.last_page or review.page
+    if last > len(pdf.pages):
         raise ValueError("invalid_locator")
     if review.ocr_sha256:
         data = safe_path(root, PurePosixPath(review.ocr_sha256)).read_bytes()
@@ -44,11 +47,10 @@ def validate_review(root: Path, d: ValidatedDocument, review: Provision, s: Sett
             or [p["page"] for p in bundle["pages"]] != list(range(1, len(pdf.pages) + 1))
         ):
             raise ValueError("ocr_provenance")
-        page = bundle["pages"][review.page - 1]["text"]
+        pages = [p["text"] for p in bundle["pages"][review.page - 1 : last]]
     else:
-        page = pdf.pages[review.page - 1].extract_text()
-    if " ".join(review.excerpt.split()) not in " ".join(page.split()):
-        raise ValueError("page_mismatch")
+        pages = [pdf.pages[i].extract_text() for i in range(review.page - 1, last)]
+    validate_pages(review, pages)
     for pin in (
         review.approval,
         review.page_review,
@@ -58,6 +60,80 @@ def validate_review(root: Path, d: ValidatedDocument, review: Provision, s: Sett
         blob = safe_path(root, PurePosixPath(pin)).read_bytes()
         if not blob or hashlib.sha256(blob).hexdigest() != pin:
             raise ValueError("missing_review_evidence")
+        if pin == review.approval:
+            # The trusted operator pins a decision covering this exact text, date,
+            # locator, page checks and applicability evidence, not just a nonempty file.
+            decision = json.loads(blob)
+            if (
+                decision.get("decision") != "approved"
+                or decision.get("scope") != review.review_scope
+            ):
+                raise ValueError("unbound_approval")
+
+
+def validate_pages(review: Provision, pages: list[str]) -> None:
+    normalized = [" ".join(t.split()) for t in pages]
+    text = " ".join(normalized)
+    excerpt = " ".join(review.excerpt.split())
+    start = text.find(excerpt)
+    if (
+        len(pages) != (review.last_page or review.page) - review.page + 1
+        or not all(normalized)
+        or start < 0
+        or text.count(excerpt) != 1
+        or start >= len(normalized[0])
+        or start + len(excerpt) <= len(text) - len(normalized[-1])
+    ):
+        raise ValueError("page_mismatch")
+    # Do not cross into a second article within a single approved unit.
+    headings = list(re.finditer(r"(?:^|\s)(Điều [0-9]+[a-z]?)\.(?=\s)", excerpt))
+    article, *parts = review.article.split(", ")
+    preceding = re.findall(r"(?:^|\s)(Điều [0-9]+[a-z]?)\.(?=\s)", text[:start])
+    if (
+        len(headings) > 1
+        or (headings and headings[0][1] != article)
+        or (not headings and preceding and preceding[-1] != article)
+    ):
+        raise ValueError("article_mismatch")
+    if parts:
+        paragraph = parts[0].split()[-1]
+        marker = re.search(r"(?<!Điều )\b([1-9][0-9]*)\.\s", excerpt)
+        if len(parts) == 1 and (not marker or marker[1] != paragraph):
+            raise ValueError("paragraph_mismatch")
+        if len(parts) == 2:
+            point = parts[1].split()[-1]
+            before = re.findall(r"(?<!Điều )\b([1-9][0-9]*)\.\s", text[:start])
+            if not excerpt.startswith(point + ") ") or (before and before[-1] != paragraph):
+                raise ValueError("point_mismatch")
+
+
+def pin_parts(
+    review: Provision, ds: str, doc: str, parts: list[dict[str, Any]]
+) -> tuple[dict[str, str], dict[str, tuple[int, int]] | None]:
+    """Match every returned piece once, with no omitted condition or overlapping text."""
+    if not 1 <= len(parts) <= 32:
+        raise ValueError("unexpected_chunk_count")
+    chunks = {}
+    spans = {}
+    for part in parts:
+        key = identifier(part["id"])
+        t = part["content"]
+        if (
+            not part["available"]
+            or (part["dataset_id"], part["document_id"], part["docnm_kwd"])
+            != (ds, doc, review.name)
+            or key in chunks
+            or not isinstance(t, str)
+            or not t.strip()
+            or review.excerpt.count(t) != 1
+        ):
+            raise ValueError("extract_mismatch")
+        offset = review.excerpt.index(t)
+        spans[key] = (offset, offset + len(t))
+        chunks[key] = digest(t)
+    if len(chunks) == 1 and list(chunks.values()) == [digest(review.excerpt)]:
+        return chunks, None
+    return chunks, spans
 
 
 async def stage(
@@ -93,7 +169,7 @@ async def stage(
         ).scalars()
     )
     names.add(review.name)
-    key = review.key
+    key = review.content_key
     prior = (
         await conn.execute(select(provisions).where(provisions.c.job_key == key))
     ).one_or_none()
@@ -147,28 +223,12 @@ async def stage(
         or row["ingestion_status"] == "UNSTART"
     ):
         raise ValueError("reconcile_parse")
-    if await poll(c, ds, names, review.name, doc) != 1:
+    count = await poll(c, ds, names, review.name, doc)
+    data = await api(c, "GET", f"{BASE}/{ds}/documents/{doc}/chunks", params={"page_size": 32})
+    if count != data["total"] or count != len(data["chunks"]):
         raise ValueError("unexpected_chunk_count")
-    data = await api(c, "GET", f"{BASE}/{ds}/documents/{doc}/chunks", params={"page_size": 2})
-    [part] = data["chunks"]
-    if (
-        data["total"] != 1
-        or not part["available"]
-        or (part["dataset_id"], part["document_id"], part["docnm_kwd"], part["content"])
-        != (ds, doc, review.name, review.excerpt)
-    ):
-        raise ValueError("extract_mismatch")
-    chunks = {identifier(part["id"]): digest(review.excerpt)}
-    if state in ("verified", "indexed_review"):
-        if not prior or prior.chunk_pin != digest(chunks):
-            raise ValueError("stale_chunks")
-    else:
-        await conn.execute(
-            update(provisions).where(provisions.c.job_key == key).values(chunk_pin=digest(chunks))
-        )
-        await conn.execute(update(jobs).where(job).values(stage="indexed_review"))
-        await conn.commit()
-    return CheckedFile(
+    chunks, spans = pin_parts(review, ds, doc, data["chunks"])
+    checked = CheckedFile(
         record=d.record_id,
         version_id=original.version_id,
         dataset_id=ds,
@@ -177,23 +237,55 @@ async def stage(
         anchors=True,
         chunks=chunks,
         law=review,
+        spans=spans,
     )
+    if not checked.complete():
+        raise ValueError("incomplete_extract")
+    if state in ("verified", "indexed_review"):
+        if not prior or prior.chunk_pin != checked.chunk_pin:
+            raise ValueError("stale_chunks")
+    else:
+        await conn.execute(
+            update(provisions)
+            .where(provisions.c.job_key == key)
+            .values(chunk_pin=checked.chunk_pin)
+        )
+        await conn.execute(update(jobs).where(job).values(stage="indexed_review"))
+        await conn.commit()
+    return checked
 
 
-async def run(review: Provision, approval_pin: str | None) -> None:
+async def run(
+    review: Provision | None,
+    approval_pin: str | None,
+    candidate_pin: str | None = None,
+    remove: str | None = None,
+) -> None:
     s = Settings()
     corpus = validate(s.dataset_root)
-    d = next(x for x in corpus.documents if x.record_id == review.record)
-    validate_review(Path(".bootstrap/context/legal-review"), d, review, s)
-    if approval_pin is None:
-        print("DRY_RUN", review.key)
-        return
-    pin = s.approved_kb_sha256
-    if approval_pin != review.key or not s.live_enabled or not s.ragflow_api_key or not pin:
-        raise ValueError("approval_required")
     folder = Path("artifacts/local/kb")
+    pin = candidate_pin or s.approved_kb_sha256
+    if review:
+        d = next(x for x in corpus.documents if x.record_id == review.record)
+        validate_review(Path(".bootstrap/context/legal-review"), d, review, s)
+        if approval_pin is None:
+            print("DRY_RUN", review.key)
+            return
+    if not pin or not re.fullmatch("[a-f0-9]{64}", pin):
+        raise ValueError("base_required")
     base = Release.model_validate_json((folder / (pin + ".json")).read_bytes())
     base.check(corpus, pin, s.policy_as_of)
+    if not review:
+        candidate = base.revise(None, remove=remove)
+        candidate.check(corpus, candidate.fingerprint, s.policy_as_of)
+        save_receipt(folder / (candidate.fingerprint + ".json"), candidate)
+        print("REVIEW_REQUIRED", candidate.fingerprint)
+        return
+    if approval_pin != review.key or not s.live_enabled or not s.ragflow_api_key:
+        raise ValueError("approval_required")
+    for other in base.laws.get(review.record, ()):
+        if other.article != review.article and other.conflicts(review):
+            raise ValueError("overlapping_provisions")
     engine = engine_for(s)
     try:
         async with (
@@ -216,9 +308,7 @@ async def run(review: Provision, approval_pin: str | None) -> None:
                     review,
                     {filename(x) for x in corpus.documents if x.bucket == d.bucket},
                 )
-                candidate = base.model_copy(
-                    update={"files": [x for x in base.files if x.record != f.record] + [f]}
-                )
+                candidate = base.revise(f)
                 candidate.check(corpus, candidate.fingerprint, s.policy_as_of)
                 save_receipt(folder / (candidate.fingerprint + ".json"), candidate)
                 print("REVIEW_REQUIRED", candidate.fingerprint)
@@ -231,12 +321,21 @@ async def run(review: Provision, approval_pin: str | None) -> None:
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("review", type=Path)
+    parser.add_argument("review", type=Path, nargs="?")
+    parser.add_argument("--remove-review-key")
+    parser.add_argument("--candidate-sha256")
     parser.add_argument("--approved-stage-sha256")
     args = parser.parse_args()
+    if bool(args.review) == bool(args.remove_review_key):
+        parser.error("choose a reviewed extract or a removal")
     try:
         asyncio.run(
-            run(Provision.model_validate_json(args.review.read_bytes()), args.approved_stage_sha256)
+            run(
+                Provision.model_validate_json(args.review.read_bytes()) if args.review else None,
+                args.approved_stage_sha256,
+                args.candidate_sha256,
+                args.remove_review_key,
+            )
         )
     except Exception as exc:
         print("BLOCKED", type(exc).__name__)

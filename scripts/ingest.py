@@ -35,7 +35,7 @@ from minhan.kb import (
     source,
 )
 from minhan.manifest import ValidatedDocument, validate
-from minhan.ragflow import check_envelope, read_json
+from minhan.ragflow import check_envelope, document_pages, read_json
 from minhan.release import CheckedFile, Release, eligible, publish
 from minhan.reserve import reserve
 from scripts.app_db import APP, local_dsn
@@ -102,12 +102,15 @@ def filename(d: ValidatedDocument) -> str:
 
 
 async def inventory(c: httpx.AsyncClient, ds: str, names: set[str]) -> dict[str, Any]:
-    page = await api(c, "GET", f"{BASE}/{identifier(ds)}/documents", params={"page_size": 50})
-    docs = page["docs"]
-    if (
-        len(docs) != page["total"]
-        or len({r["name"] for r in docs}) != len(docs)
-        or any(r["name"] not in names or r["dataset_id"] != ds for r in docs)
+    async def fetch(page: int) -> dict[str, Any]:
+        data: dict[str, Any] = await api(
+            c, "GET", f"{BASE}/{identifier(ds)}/documents", params={"page_size": 50, "page": page}
+        )
+        return data
+
+    docs = await document_pages(fetch)
+    if len({r["name"] for r in docs}) != len(docs) or any(
+        r["name"] not in names or r["dataset_id"] != ds for r in docs
     ):
         raise ValueError("foreign_or_duplicate_document")
     return {r["name"]: r for r in docs}
@@ -249,6 +252,15 @@ async def run(settings: Settings, mode: str) -> None:
             receipt = Release.model_validate_json(
                 Path("artifacts/local/kb", pin + ".json").read_bytes()
             )
+            if mode == "publish" and receipt.laws:
+                from scripts.stage_law import validate_review
+
+                docs = {d.record_id: d for d in corpus.documents}
+                for record, group in receipt.laws.items():
+                    for law in group:
+                        validate_review(
+                            Path(".bootstrap/context/legal-review"), docs[record], law, settings
+                        )
             async with engine.begin() as tx:
                 await publish(
                     tx, corpus, receipt, pin, settings.policy_as_of, withdraw=mode == "withdraw"

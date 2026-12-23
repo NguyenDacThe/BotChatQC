@@ -12,14 +12,14 @@ from sqlalchemy.ext.asyncio import AsyncConnection
 from minhan.db import acl, documents, mappings, policy, provisions, versions
 from minhan.db import ingestion_jobs as jobs
 from minhan.domain import PERSONAS, AuthorizedScope, ErrorCode, ServiceError
-from minhan.kb import PROFILE, acl_hash, digest, job_key
+from minhan.kb import PROFILE, acl_hash, clean, digest, job_key
 from minhan.manifest import ValidatedCorpus, ValidatedDocument
 
 Hash = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
 
 
 class Provision(BaseModel):
-    """Operator-pinned single-page extract. Includes both human decisions and applicability evidence."""
+    """One complete reviewed provision. Page numbers refer to the original PDF."""
 
     model_config = ConfigDict(extra="forbid", frozen=True, str_strip_whitespace=True)
     record: str
@@ -27,8 +27,9 @@ class Provision(BaseModel):
     derivative: Hash
     ocr_sha256: Hash | None = None
     page: int = Field(gt=0, strict=True)
-    article: str = Field(pattern=r"^Điều [0-9]+[a-z]?(, khoản [0-9]+)?$")
-    excerpt: str = Field(min_length=16, max_length=1000)
+    last_page: int | None = Field(default=None, gt=0, strict=True)
+    article: str = Field(pattern=r"^Điều [1-9][0-9]*[a-z]?(, khoản [1-9][0-9]*(, điểm [a-zđ])?)?$")
+    excerpt: str = Field(min_length=16, max_length=12000)
     effective: date
     until: date | None
     as_of: date
@@ -38,16 +39,44 @@ class Provision(BaseModel):
     approval: Hash
 
     @property
+    def review_scope(self) -> str:
+        return digest(self.model_dump(mode="json", exclude={"approval"}))
+
+    @property
     def key(self) -> str:
-        return digest([PROFILE, self.model_dump(mode="json")])
+        return digest(
+            [
+                PROFILE,
+                self.model_dump(
+                    mode="json", exclude={"last_page"} if self.last_page is None else set()
+                ),
+            ]
+        )
+
+    @property
+    def content_key(self) -> str:
+        # Approval or date changes invalidate the release, not unchanged embeddings.
+        return digest([PROFILE, self.record, self.original, self.derivative])
 
     @property
     def name(self) -> str:
-        return f"law-{self.key}.txt"
+        return f"law-{self.content_key}.txt"
 
     @property
     def locator(self) -> str:
-        return f"{self.article}, trang PDF {self.page}"
+        end = f"–{self.last_page}" if self.last_page else ""
+        return f"{self.article}, trang PDF {self.page}{end}"
+
+    def conflicts(self, other: "Provision") -> bool:
+        if self.record != other.record:
+            return False
+        return (
+            self.article == other.article
+            or self.article.startswith(other.article + ",")
+            or other.article.startswith(self.article + ",")
+            or clean(self.excerpt) in clean(other.excerpt)
+            or clean(other.excerpt) in clean(self.excerpt)
+        )
 
     def covers(self, d: ValidatedDocument, day: date) -> bool:
         return (
@@ -56,6 +85,7 @@ class Provision(BaseModel):
             and d.bucket != "G-LOCK"
             and self.record == d.record_id
             and self.original == d.sha256
+            and (self.last_page is None or self.page < self.last_page <= self.page + 15)
             and self.effective <= day == self.as_of
             and (self.until is None or day < self.until)
             and self.derivative == hashlib.sha256(self.excerpt.encode()).hexdigest()
@@ -73,8 +103,36 @@ class CheckedFile(BaseModel):
     anchors: Literal[True]
     law: Provision | None = None
 
+    # Each span is an exact substring in the immutable reviewed extract.
+    spans: dict[str, tuple[int, int]] | None = None
+
+    @property
+    def chunk_pin(self) -> str:
+        return digest([self.chunks, self.spans]) if self.spans is not None else digest(self.chunks)
+
+    def complete(self) -> bool:
+        if not self.law:
+            return self.spans is None
+        if self.spans is None:
+            return list(self.chunks.values()) == [digest(self.law.excerpt)]
+        if not 1 <= len(self.chunks) <= 32 or self.chunks.keys() != self.spans.keys():
+            return False
+        end = 0
+        text = self.law.excerpt
+        for key, (a, b) in sorted(self.spans.items(), key=lambda row: row[1]):
+            if (
+                not 0 <= a < b <= len(text)
+                or a < end
+                or text[end:a].strip()
+                or not text[a:b].strip()
+                or digest(text[a:b]) != self.chunks[key]
+            ):
+                return False
+            end = b
+        return not text[end:].strip()
+
     def key(self, d: ValidatedDocument) -> str:
-        return self.law.key if self.law else job_key(d)
+        return self.law.content_key if self.law else job_key(d)
 
 
 class Release(BaseModel):
@@ -89,25 +147,68 @@ class Release(BaseModel):
         return digest(self.model_dump(mode="json", exclude_none=True))
 
     @property
-    def laws(self) -> dict[str, Provision]:
-        return {f.record: f.law for f in self.files if f.law}
+    def laws(self) -> dict[str, tuple[Provision, ...]]:
+        groups: dict[str, list[Provision]] = {}
+        for f in self.files:
+            if f.law:
+                groups.setdefault(f.record, []).append(f.law)
+        return {k: tuple(v) for k, v in groups.items()}
+
+    def revise(self, entry: CheckedFile | None, *, remove: str | None = None) -> "Release":
+        """Replace one approved locator, or explicitly withdraw it by review key."""
+        if (entry is None) == (remove is None) or (entry and not entry.law):
+            raise ValueError("invalid_delta")
+        keep = []
+        found = False
+        for previous in self.files:
+            if previous.law:
+                if remove and previous.law.key == remove:
+                    found = True
+                    continue
+                if (
+                    entry
+                    and entry.law
+                    and previous.record == entry.record
+                    and previous.law.article == entry.law.article
+                ):
+                    if (
+                        entry.version_id != previous.version_id
+                        or entry.dataset_id != previous.dataset_id
+                    ):
+                        raise ValueError("changed_version")
+                    keep.append(entry)
+                    found = True
+                    continue
+            keep.append(previous)
+        if not found:
+            if not entry:
+                raise ValueError("unknown_provision")
+            keep.append(entry)
+        return self.model_copy(update={"files": keep})
 
     def check(self, corpus: ValidatedCorpus, pin: str, as_of: date | None = None) -> None:
         laws = self.laws
         docs = {d.record_id: d for d in corpus.documents}
+        identities: dict[str, tuple[UUID, str]] = {}
         for f in self.files:
+            identity = (f.version_id, f.dataset_id)
+            if identities.setdefault(f.record, identity) != identity or not f.complete():
+                raise ValueError("inconsistent_file")
             if f.law and (
                 not as_of
                 or f.record not in docs
                 or not f.law.covers(docs[f.record], as_of)
                 or f.name != f.law.name
-                or len(f.chunks) != 1
-                or list(f.chunks.values()) != [digest(f.law.excerpt)]
             ):
                 raise ValueError("invalid_law_review")
-        expected = {
-            d.record_id for d in corpus.documents if eligible(d, laws.get(d.record_id), as_of)
-        }
+        for group in laws.values():
+            if any(
+                review.conflicts(other) for i, review in enumerate(group) for other in group[:i]
+            ):
+                raise ValueError("overlapping_provisions")
+        internal = {d.record_id for d in corpus.documents if eligible(d)}
+        expected = internal | laws.keys()
+        count = len(internal) + sum(map(len, laws.values()))
         if (
             self.profile != PROFILE
             or self.manifest != corpus.input_sha256
@@ -115,22 +216,28 @@ class Release(BaseModel):
             or self.fingerprint != pin
             or not expected
             or {f.record for f in self.files} != expected
-            or len(self.files) != len(expected)
+            or len(self.files) != count
             or any(not f.chunks for f in self.files)
-            or len({f.document_id for f in self.files}) != len(expected)
+            or len({f.document_id for f in self.files}) != count
             or len({f.version_id for f in self.files}) != len(expected)
         ):
             raise ValueError("incomplete_or_unapproved_release")
 
     def check_scope(self, scope: AuthorizedScope) -> None:
-        expected = {f.version_id: f for f in self.files}
+        expected = {f.document_id: f for f in self.files}
         for m in scope.mappings:
-            f = expected.get(m.version_id)
-            if not f or (f.dataset_id, f.document_id, f.name, f.record.split("@")[0]) != (
-                m.dataset_id,
-                m.document_id,
-                m.source_name,
-                m.logical_id,
+            f = expected.get(m.document_id)
+            if (
+                not f
+                or f.version_id != m.version_id
+                or (f.law.key if f.law else None) != m.provision_key
+                or (f.dataset_id, f.document_id, f.name, f.record.split("@")[0])
+                != (
+                    m.dataset_id,
+                    m.document_id,
+                    m.source_name,
+                    m.logical_id,
+                )
             ):
                 raise ServiceError(ErrorCode.STALE_SCOPE)
 
@@ -149,9 +256,13 @@ def select_versions(
     corpus: ValidatedCorpus, as_of: date, historical: bool, release: Release | None = None
 ) -> dict[str, ValidatedDocument]:
     result = {}
+    groups = release.laws if release and not historical else {}
     for d in corpus.documents:
-        if release and not historical and d.record_id in release.laws:
-            if not eligible(d, release.laws[d.record_id], as_of) or d.doc_id in result:
+        if d.record_id in groups:
+            if (
+                not all(eligible(d, law, as_of) for law in groups[d.record_id])
+                or d.doc_id in result
+            ):
                 raise ValueError("invalid_law_review")
             result[d.doc_id] = d
             continue
@@ -229,11 +340,13 @@ async def _publish(
             await verify_provision(conn, f, d, None)
             if not withdraw:
                 await conn.execute(
-                    update(jobs).where(jobs.c.idempotency_key == f.law.key).values(stage="verified")
+                    update(jobs)
+                    .where(jobs.c.idempotency_key == f.law.content_key)
+                    .values(stage="verified")
                 )
                 await conn.execute(
                     update(provisions)
-                    .where(provisions.c.job_key == f.law.key)
+                    .where(provisions.c.job_key == f.law.content_key)
                     .values(release_pin=pin)
                 )
             continue
@@ -307,7 +420,7 @@ async def verify_provision(
         .join(documents, documents.c.logical_id == versions.c.logical_id)
         .where(
             provisions.c.release_pin == pin,
-            provisions.c.job_key == f.law.key,
+            provisions.c.job_key == f.law.content_key,
             jobs.c.stage == ("verified" if pin else "indexed_review"),
             jobs.c.version_id == f.version_id,
             mappings.c.dataset_id == f.dataset_id,
@@ -326,7 +439,7 @@ async def verify_provision(
             provisions.c.dataset_id == f.dataset_id,
             provisions.c.document_id == f.document_id,
             provisions.c.source_name == f.name,
-            provisions.c.chunk_pin == digest(f.chunks),
+            provisions.c.chunk_pin == f.chunk_pin,
         )
     )
     if not await conn.scalar(stmt if pin else stmt.with_for_update()):

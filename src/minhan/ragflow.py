@@ -1,6 +1,7 @@
 import asyncio
 import json
 from collections import Counter
+from collections.abc import Awaitable, Callable
 from typing import Annotated, Any, Literal
 
 import httpx
@@ -54,7 +55,7 @@ class Aggregation(Contract):
 class RawData(Contract):
     chunks: list[RawChunk] = Field(max_length=5)
     labels: dict[str, object] | None = Field(default=None, max_length=0)
-    doc_aggs: list[Aggregation] = Field(default_factory=list, max_length=48)
+    doc_aggs: list[Aggregation] = Field(default_factory=list, max_length=1000)
     total: int | None = Field(default=None, ge=0)
 
 
@@ -109,6 +110,33 @@ async def read_json(response: httpx.Response, limit: int) -> Any:
         raise ServiceError(ErrorCode.UNSAFE_RESPONSE) from None
 
 
+async def document_pages(
+    fetch: Callable[[int], Awaitable[dict[str, Any]]],
+) -> list[dict[str, Any]]:
+    """Bound inventory scans and reject partial or unstable results."""
+    rows: list[dict[str, Any]] = []
+    total = None
+    for page in range(1, 21):
+        data = await fetch(page)
+        batch = data["docs"]
+        if total is None:
+            total = data["total"]
+        if (
+            type(total) is not int
+            or not 0 <= total <= 1000
+            or total != data["total"]
+            or not isinstance(batch, list)
+            or len(batch) != min(50, total - len(rows))
+        ):
+            raise ValueError("unstable_inventory")
+        rows.extend(batch)
+        if len(rows) == total:
+            if len({r["id"] for r in rows}) != total:
+                raise ValueError("duplicate_document")
+            return rows
+    raise ValueError("inventory_limit")
+
+
 def validate_response(
     body: Any, scope: AuthorizedScope, release: Release | None = None
 ) -> tuple[Evidence, ...]:
@@ -117,10 +145,12 @@ def validate_response(
         data = Envelope.model_validate(body).data
     except ValidationError:
         raise ServiceError(ErrorCode.UNSAFE_RESPONSE) from None
+    if release is None and any(m.provision_key for m in scope.mappings):
+        raise ServiceError(ErrorCode.STALE_SCOPE)
     pinned = {}
     if release:
         release.check_scope(scope)
-        pinned = {f.version_id: f for f in release.files}
+        pinned = {f.document_id: f for f in release.files}
     by_pair = {(m.dataset_id, m.document_id): m for m in scope.mappings}
     by_doc = {m.document_id: m for m in scope.mappings}
     seen: set[str] = set()
@@ -147,7 +177,7 @@ def validate_response(
                 release is not None
                 and (
                     chunk.document_keyword != mapping.source_name
-                    or pinned[mapping.version_id].chunks.get(chunk.id) != digest(chunk.content)
+                    or pinned[mapping.document_id].chunks.get(chunk.id) != digest(chunk.content)
                 )
             )
             or (
@@ -180,7 +210,7 @@ def validate_response(
             or item.doc_id in aggregate_ids
             or (release is None and item.count != counts[item.doc_id])
             or item.count < counts[item.doc_id]
-            or (release is not None and item.count > len(pinned[mapping.version_id].chunks))
+            or (release is not None and item.count > len(pinned[mapping.document_id].chunks))
         ):
             raise ServiceError(ErrorCode.UNSAFE_RESPONSE)
         aggregate_ids.add(item.doc_id)
@@ -252,7 +282,7 @@ class RAGFlowGateway:
         ):
             raise ServiceError(ErrorCode.STALE_SCOPE)
         self.release.check_scope(scope)
-        pins = next(f.chunks for f in self.release.files if f.version_id == m.version_id)
+        pins = next(f.chunks for f in self.release.files if f.document_id == m.document_id)
         if len(pins) > 20:
             return ()
         async with httpx.AsyncClient(
@@ -295,6 +325,8 @@ class RAGFlowGateway:
 
     async def retrieve(self, question: str, scope: AuthorizedScope) -> tuple[Evidence, ...]:
         if not isinstance(scope, AuthorizedScope) or not scope.mappings:
+            raise ServiceError(ErrorCode.STALE_SCOPE)
+        if not self.release and any(m.provision_key for m in scope.mappings):
             raise ServiceError(ErrorCode.STALE_SCOPE)
         if self.settings.expected_ragflow_tag != RAGFLOW_TAG:
             raise ServiceError(ErrorCode.UNAVAILABLE)
