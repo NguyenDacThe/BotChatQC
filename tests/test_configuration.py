@@ -85,7 +85,7 @@ async def test_offline_network_guard_blocks_dns_and_localhost() -> None:
         sock.connect(("127.0.0.1", 8088))
     async with httpx.AsyncClient(trust_env=False) as client:
         with pytest.raises(AssertionError, match="offline test profile"):
-            await client.get("https://api.xkiro.com/v1/models")
+            await client.get("https://api.openai.com/v1/models")
         with pytest.RaisesGroup(
             pytest.RaisesExc(OfflineNetworkError, match="offline test profile"),
             allow_unwrapped=True,

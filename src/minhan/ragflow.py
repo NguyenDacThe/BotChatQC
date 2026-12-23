@@ -30,6 +30,9 @@ class RawChunk(Contract):
     content: str = Field(min_length=1, max_length=12000, repr=False)
     document_keyword: str | None = Field(default=None, repr=False)
     document_metadata: ChunkTags | None = None
+    doc_type_kwd: Literal["", "txt", "text"] | None = None
+    mom_id: ID | Literal[""] | None = None
+    row_id: None = None
     highlight: Literal[""] | None = None
     image_id: Literal[""] | None = None
     important_keywords: list[Literal[""]] = Field(default_factory=list, max_length=10)
@@ -48,6 +51,7 @@ class Aggregation(Contract):
 
 class RawData(Contract):
     chunks: list[RawChunk] = Field(max_length=5)
+    labels: dict[str, object] | None = Field(default=None, max_length=0)
     doc_aggs: list[Aggregation] = Field(default_factory=list, max_length=48)
     total: int | None = Field(default=None, ge=0)
 
@@ -119,6 +123,7 @@ def validate_response(body: Any, scope: AuthorizedScope) -> tuple[Evidence, ...]
         if (
             mapping is None
             or chunk.id in seen
+            or chunk.mom_id not in (None, "", chunk.id)
             or (mapping.logical_id.startswith("TL-") and chunk.document_metadata is None)
             or not chunk.content.strip()
             or (
@@ -176,7 +181,7 @@ class RAGFlowGateway:
             "document_ids": sorted(item.document_id for item in scope.mappings),
             "page": 1,
             "page_size": 5,
-            "keyword": True,
+            "keyword": False,
             "highlight": False,
             "include_knowledge_compilation": False,
             "use_kg": False,

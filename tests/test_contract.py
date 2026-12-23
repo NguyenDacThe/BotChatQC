@@ -6,7 +6,7 @@ import pytest
 
 from minhan.config import IsolatedSettings
 from minhan.domain import AuthorizedScope, ErrorCode, ServiceError
-from minhan.ragflow import RAGFlowGateway
+from minhan.ragflow import RAGFlowGateway, validate_response
 from tests.helpers import QUESTION, chunk, permitted
 
 pytestmark = pytest.mark.contract
@@ -14,6 +14,21 @@ pytestmark = pytest.mark.contract
 
 def gateway(handler: httpx.MockTransport) -> RAGFlowGateway:
     return RAGFlowGateway(IsolatedSettings(app_env="test"), transport=handler)
+
+
+def test_v110_smoke_metadata_is_bounded() -> None:
+    scope = permitted()
+    sample = chunk(scope) | {"doc_type_kwd": "txt", "mom_id": "chunk-1", "row_id": None}
+    data = {"chunks": [sample], "labels": None}
+    assert len(validate_response({"code": 0, "data": data}, scope)) == 1
+    assert validate_response({"code": 0, "data": {"chunks": [], "labels": {}}}, scope) == ()
+    for field in ("doc_type_kwd", "mom_id", "row_id"):
+        with pytest.raises(ServiceError, match="unsafe_response"):
+            validate_response(
+                {"code": 0, "data": data | {"chunks": [sample | {field: "other"}]}}, scope
+            )
+    with pytest.raises(ServiceError, match="unsafe_response"):
+        validate_response({"code": 0, "data": data | {"labels": {"other": 1}}}, scope)
 
 
 async def test_scoped_request_v110_contract() -> None:
@@ -28,6 +43,7 @@ async def test_scoped_request_v110_contract() -> None:
         assert payload["document_ids"] == [mapping.document_id]
         assert payload["question"] == QUESTION
         assert payload["include_knowledge_compilation"] is False
+        assert payload["keyword"] is False
         sample = chunk(scope)
         del sample["document_metadata"]  # The documented v1.1.0 example omits this field.
         return httpx.Response(

@@ -13,11 +13,45 @@ from scripts.phase0_api import (
     Phase0Error,
     embedding_dimensions,
     openai_post,
+    ragflow_auth_check,
     read_openai_config,
 )
 from scripts.phase0_smoke import FIXTURES, Indexed, retrieve, verify_raw
 
 pytestmark = pytest.mark.contract
+
+
+@pytest.mark.parametrize(
+    ("status", "body"),
+    [(200, {"code": 105}), (401, {"code": 401, "data": [{"id": "unexpected"}]})],
+)
+async def test_auth_probe_rejects_unrelated_errors_and_data(
+    status: int, body: dict[str, object]
+) -> None:
+    def fake(request: httpx.Request) -> httpx.Response:
+        if (
+            request.url.path.endswith("/datasets")
+            and request.headers.get("authorization") == "Bearer synthetic"
+        ):
+            return httpx.Response(200, json={"code": 0, "data": []})
+        return httpx.Response(status, json=body)
+
+    async with httpx.AsyncClient(
+        base_url="http://127.0.0.1:8088", transport=httpx.MockTransport(fake)
+    ) as rag:
+        report = await ragflow_auth_check(rag, "synthetic")
+    assert report["valid"]["pass"]
+    assert not any(report[name]["pass"] for name in ("invalid", "missing", "missing_endpoint"))
+
+
+@pytest.mark.parametrize("code", [105, 401, 500])
+async def test_negative_scope_cannot_pass_on_upstream_failure(code: int) -> None:
+    async with httpx.AsyncClient(
+        base_url="http://127.0.0.1:8088",
+        transport=httpx.MockTransport(lambda _: httpx.Response(200, json={"code": code})),
+    ) as rag:
+        with pytest.raises(Phase0Error, match="retrieval_http"):
+            await retrieve(rag, ["a" * 32], ["b" * 32], None)
 
 
 def test_healthz_dependency_object_rejects_unhealthy_and_error_envelope() -> None:

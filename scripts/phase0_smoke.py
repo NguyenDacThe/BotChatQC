@@ -200,7 +200,7 @@ def verify_raw(body: dict[str, Any], permitted: Indexed | None) -> int:
     ):
         raise Phase0Error("unrecognized_retrieval_metadata")
     result = data["chunks"]
-    aggregates = data.get("doc_aggs") or []
+    aggregates = data.get("doc_aggs", [])
     if not isinstance(aggregates, list):
         raise Phase0Error("unrecognized_document_aggregate")
     if permitted is None:
@@ -310,12 +310,7 @@ async def retrieve(
     if not isinstance(body, dict) or type(body.get("code")) is not int:
         raise Phase0Error("missing_retrieval_code")
     code = body["code"]
-    if response.status_code in (200, 400, 404) and code != 0 and permitted is None:
-        if body.get("data"):
-            raise Phase0Error("negative_scope_error_contains_data")
-        if any(f.marker in response.text for f in FIXTURES):
-            raise Phase0Error("negative_scope_error_contains_marker")
-        return {"http": response.status_code, "code": code, "chunks": 0}
+    # RF-04/05 must prove an empty result, not just a failed request.
     if response.status_code != 200 or code != 0:
         raise Phase0Error(f"retrieval_http_{response.status_code}_code_{code}")
     return {"http": 200, "code": 0, "chunks": verify_raw(body, permitted)}

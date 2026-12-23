@@ -103,12 +103,16 @@ async def ragflow_auth_check(rag: httpx.AsyncClient, key: str) -> dict[str, Any]
         if case == "valid":
             passed = status == 200 and code == 0 and isinstance(body.get("data"), list)
         else:
-            passed = status in (401, 403) or (status == 200 and code is not None and code != 0)
+            passed = (
+                status in (200, 401, 403)
+                and code in (108, 109, 401, 403)
+                and body.get("data") in (None, [])
+            )
         results[case] = {"pass": passed, "http": status, "code": code}
     status, body = await response_summary(rag, "/api/v1/phase0-nonexistent", key)
     code = _app_code(body)
     results["missing_endpoint"] = {
-        "pass": status == 404 or (status == 200 and code is not None and code != 0),
+        "pass": status in (200, 404) and code == 404 and body.get("data") is None,
         "http": status,
         "code": code,
     }
