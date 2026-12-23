@@ -3,6 +3,7 @@ import hashlib
 import json
 import re
 import stat
+import sys
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import date
@@ -87,7 +88,7 @@ class ValidatedCorpus:
 def _is_link(path: Path) -> bool:
     details = path.lstat()
     return path.is_symlink() or bool(
-        getattr(details, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+        sys.platform == "win32" and details.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
     )
 
 
