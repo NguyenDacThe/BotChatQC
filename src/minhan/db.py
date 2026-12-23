@@ -50,7 +50,7 @@ from minhan.domain import (
 )
 from minhan.security import Account
 
-SCHEMA_REVISION = "0003_minhan"
+SCHEMA_REVISION = "0004_locked"
 metadata = MetaData(
     naming_convention={
         "ix": "ix_%(table_name)s_%(column_0_name)s",
@@ -219,7 +219,10 @@ ingestion_jobs = Table(
     CheckConstraint(
         "error_code IS NULL OR error_code ~ '^[a-z][a-z0-9_]{0,47}$'", name="error_code"
     ),
-    _enum("stage", ("planned", "uploaded", "parsing", "quarantined", "verified", "failed")),
+    _enum(
+        "stage",
+        ("planned", "uploaded", "parsing", "quarantined", "verified", "failed", "indexed_locked"),
+    ),
 )
 
 request_trace = Table(

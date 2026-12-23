@@ -8,10 +8,12 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from minhan.config import RAGFLOW_TAG, Settings
 from minhan.domain import AuthorizedScope, ErrorCode, Evidence, ProviderError, ServiceError
+from minhan.kb import digest
+from minhan.release import Release
 
 ID = Annotated[str, Field(min_length=1, max_length=128, pattern=r"^[a-zA-Z0-9_-]+$")]
 Score = Annotated[float, Field(allow_inf_nan=False)]
-Position = Annotated[list[int], Field(min_length=5, max_length=5)]
+Position = Annotated[list[Score], Field(min_length=5, max_length=5)]
 
 
 class Contract(BaseModel):
@@ -30,11 +32,11 @@ class RawChunk(Contract):
     content: str = Field(min_length=1, max_length=12000, repr=False)
     document_keyword: str | None = Field(default=None, repr=False)
     document_metadata: ChunkTags | None = None
-    doc_type_kwd: Literal["", "txt", "text"] | None = None
+    doc_type_kwd: Literal["", "txt", "text", "table"] | None = None
     mom_id: ID | Literal[""] | None = None
     row_id: None = None
     highlight: Literal[""] | None = None
-    image_id: Literal[""] | None = None
+    image_id: ID | Literal[""] | None = None
     important_keywords: list[Literal[""]] = Field(default_factory=list, max_length=10)
     tag_kwd: list[Literal[""]] = Field(default_factory=list, max_length=10)
     positions: list[Position | Literal[""]] = Field(default_factory=list, max_length=100)
@@ -107,12 +109,18 @@ async def read_json(response: httpx.Response, limit: int) -> Any:
         raise ServiceError(ErrorCode.UNSAFE_RESPONSE) from None
 
 
-def validate_response(body: Any, scope: AuthorizedScope) -> tuple[Evidence, ...]:
+def validate_response(
+    body: Any, scope: AuthorizedScope, release: Release | None = None
+) -> tuple[Evidence, ...]:
     check_envelope(body)
     try:
         data = Envelope.model_validate(body).data
     except ValidationError:
         raise ServiceError(ErrorCode.UNSAFE_RESPONSE) from None
+    pinned = {}
+    if release:
+        release.check_scope(scope)
+        pinned = {f.version_id: f for f in release.files}
     by_pair = {(m.dataset_id, m.document_id): m for m in scope.mappings}
     by_doc = {m.document_id: m for m in scope.mappings}
     seen: set[str] = set()
@@ -123,8 +131,30 @@ def validate_response(body: Any, scope: AuthorizedScope) -> tuple[Evidence, ...]
         if (
             mapping is None
             or chunk.id in seen
+            or (
+                chunk.image_id
+                and (release is None or chunk.image_id != f"{chunk.dataset_id}-{chunk.id}")
+            )
             or chunk.mom_id not in (None, "", chunk.id)
-            or (mapping.logical_id.startswith("TL-") and chunk.document_metadata is None)
+            or (
+                mapping.logical_id.startswith("TL-")
+                and chunk.document_metadata is None
+                and release is None
+            )
+            # The v1.1.0 search route may omit custom tags. Require exact independently
+            # verified physical membership, source name AND the QA chunk checksum.
+            or (
+                release is not None
+                and (
+                    chunk.document_keyword != mapping.source_name
+                    or pinned[mapping.version_id].chunks.get(chunk.id) != digest(chunk.content)
+                )
+            )
+            or (
+                "document_metadata" in chunk.model_fields_set
+                and chunk.document_metadata is None
+                and mapping.logical_id.startswith("TL-")
+            )
             or not chunk.content.strip()
             or (
                 chunk.document_keyword is not None and chunk.document_keyword != mapping.source_name
@@ -148,19 +178,55 @@ def validate_response(body: Any, scope: AuthorizedScope) -> tuple[Evidence, ...]
             mapping is None
             or item.doc_name != mapping.source_name
             or item.doc_id in aggregate_ids
-            or item.count != counts[item.doc_id]
+            or (release is None and item.count != counts[item.doc_id])
+            or item.count < counts[item.doc_id]
+            or (release is not None and item.count > len(pinned[mapping.version_id].chunks))
         ):
             raise ServiceError(ErrorCode.UNSAFE_RESPONSE)
         aggregate_ids.add(item.doc_id)
-    if data.total is not None and data.total != len(evidence):
+    if data.total is not None and (
+        data.total < len(evidence)
+        or (data.total != len(evidence) and (release is None or len(evidence) != 5))
+    ):
         raise ServiceError(ErrorCode.UNSAFE_RESPONSE)
     return tuple(evidence)
 
 
-class RAGFlowGateway:
-    """P1 verifies a narrow documented contract via explicit mock transport."""
+async def verify_documents(client: httpx.AsyncClient, evidence: tuple[Evidence, ...]) -> None:
+    for mapping in dict.fromkeys(e.mapping for e in evidence):
+        async with client.stream(
+            "GET",
+            f"/api/v1/datasets/{mapping.dataset_id}/documents",
+            params={"id": mapping.document_id, "page_size": 1},
+        ) as response:
+            body = await read_json(response, 256_000)
+        check_envelope(body)
+        try:
+            [doc] = body["data"]["docs"]
+            if (
+                body["data"]["total"] != 1
+                or doc["id"] != mapping.document_id
+                or doc["dataset_id"] != mapping.dataset_id
+                or doc["name"] != mapping.source_name
+                or doc["ingestion_status"] != "COMPLETED"
+                or doc["meta_fields"]
+                != {"logical_id": mapping.logical_id, "version_id": str(mapping.version_id)}
+            ):
+                raise ValueError
+        except (KeyError, TypeError, ValueError):
+            raise ServiceError(ErrorCode.UNSAFE_RESPONSE) from None
 
-    def __init__(self, settings: Settings, *, transport: httpx.MockTransport | None = None) -> None:
+
+class RAGFlowGateway:
+    """Scoped RAGFlow B0. Network requests require a reviewed release."""
+
+    def __init__(
+        self,
+        settings: Settings,
+        *,
+        transport: httpx.MockTransport | None = None,
+        release: Release | None = None,
+    ) -> None:
         if transport is not None and (
             not isinstance(transport, httpx.MockTransport)
             or settings.app_env != "test"
@@ -169,12 +235,77 @@ class RAGFlowGateway:
             raise ValueError("mock transport requires offline APP_ENV=test")
         self.settings = settings
         self.transport = transport
+        self.release = release
+
+    async def tables(self, scope: AuthorizedScope, first: Evidence) -> tuple[Evidence, ...]:
+        """Expand only the top document, validating the entire page against QC pins."""
+        m = first.mapping
+        s = self.settings
+        if (
+            not s.live_enabled
+            or not s.ragflow_api_key
+            or not self.release
+            or self.release.fingerprint != s.approved_kb_sha256
+            or m not in scope.mappings
+        ):
+            raise ServiceError(ErrorCode.STALE_SCOPE)
+        self.release.check_scope(scope)
+        pins = next(f.chunks for f in self.release.files if f.version_id == m.version_id)
+        if len(pins) > 20:
+            return ()
+        async with httpx.AsyncClient(
+            base_url=s.ragflow_base_url,
+            headers={"Authorization": "Bearer " + s.ragflow_api_key.get_secret_value()},
+            trust_env=False,
+            timeout=s.dependency_timeout_seconds,
+        ) as client:
+            async with client.stream(
+                "GET",
+                f"/api/v1/datasets/{m.dataset_id}/documents/{m.document_id}/chunks",
+                params={"page_size": 20},
+            ) as response:
+                obj = await read_json(response, 256000)
+            check_envelope(obj)
+            try:
+                rows = obj["data"]["chunks"]
+                if (
+                    obj["data"]["total"] != len(pins)
+                    or len(rows) != len(pins)
+                    or {r["id"] for r in rows} != set(pins)
+                ):
+                    raise ValueError
+                for r in rows:
+                    if (
+                        r["dataset_id"] != m.dataset_id
+                        or r["document_id"] != m.document_id
+                        or r["docnm_kwd"] != m.source_name
+                        or not r["available"]
+                        or digest(r["content"]) != pins[r["id"]]
+                    ):
+                        raise ValueError
+                return tuple(
+                    Evidence(m, r["id"], r["content"]) for r in rows if "<table" in r["content"]
+                )
+            except (ValueError, KeyError, TypeError):
+                raise ServiceError(ErrorCode.UNSAFE_RESPONSE) from None
 
     async def retrieve(self, question: str, scope: AuthorizedScope) -> tuple[Evidence, ...]:
         if not isinstance(scope, AuthorizedScope) or not scope.mappings:
             raise ServiceError(ErrorCode.STALE_SCOPE)
-        if self.transport is None or self.settings.expected_ragflow_tag != RAGFLOW_TAG:
+        if self.settings.expected_ragflow_tag != RAGFLOW_TAG:
             raise ServiceError(ErrorCode.UNAVAILABLE)
+        headers = {}
+        if self.transport is None:
+            key = self.settings.ragflow_api_key
+            if (
+                not self.settings.live_enabled
+                or not key
+                or not self.release
+                or self.release.fingerprint != self.settings.approved_kb_sha256
+            ):
+                raise ServiceError(ErrorCode.UNAVAILABLE)
+            self.release.check_scope(scope)
+            headers["Authorization"] = "Bearer " + key.get_secret_value()
         request = {
             "question": question,
             "dataset_ids": sorted({item.dataset_id for item in scope.mappings}),
@@ -192,6 +323,7 @@ class RAGFlowGateway:
                     httpx.AsyncClient(
                         base_url=self.settings.ragflow_base_url,
                         transport=self.transport,
+                        headers=headers,
                         trust_env=False,
                         follow_redirects=False,
                         timeout=self.settings.dependency_timeout_seconds,
@@ -199,8 +331,11 @@ class RAGFlowGateway:
                     client.stream("POST", "/api/v1/retrieval", json=request) as response,
                 ):
                     body = await read_json(response, 256_000)
+                    evidence = validate_response(body, scope, self.release)
+                    if self.release:
+                        await verify_documents(client, evidence)
         except (TimeoutError, httpx.TimeoutException):
             raise ServiceError(ErrorCode.TIMEOUT) from None
         except httpx.HTTPError:
             raise ServiceError(ErrorCode.UPSTREAM_ERROR) from None
-        return validate_response(body, scope)
+        return evidence
