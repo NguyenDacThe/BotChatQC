@@ -21,8 +21,8 @@ from sqlalchemy.ext.asyncio import AsyncConnection
 from minhan.config import Settings
 from minhan.db import engine_for, mappings, policy, provisions, versions
 from minhan.db import ingestion_jobs as jobs
-from minhan.kb import digest, job_key, legal_page, source
-from minhan.law_word import read_pages, review_pages
+from minhan.kb import clean, digest, job_key, legal_page, source
+from minhan.law_word import read_pages, review_window
 from minhan.live import ATTACK
 from minhan.manifest import ValidatedDocument, safe_path, validate
 from minhan.release import CheckedFile, Provision, Release
@@ -52,13 +52,18 @@ def validate_review(root: Path, d: ValidatedDocument, review: Provision, s: Sett
                 prior
             ) != read_pages(source(s.dataset_root, d)):
                 raise ValueError("embedding_origin_mismatch")
-        number, pages = review_pages(s.dataset_root, d, review.page, last)
+        number, pages, previous, following = review_window(s.dataset_root, d, review.page, last)
         # Include only the pinned catalog title to disambiguate similar clauses
         # in retrieval. The rest must match the PDF-backed page text exactly.
         prefix = f"{d.title} ({number}) — "
         if not review.excerpt.startswith(prefix):
             raise ValueError("law_title")
-        validate_pages(review.model_copy(update={"excerpt": review.excerpt[len(prefix) :]}), pages)
+        validate_pages(
+            review.model_copy(update={"excerpt": review.excerpt[len(prefix) :]}),
+            pages,
+            previous=previous,
+            following=following,
+        )
     else:
         validate_pdf(root, d, review, s, last)
     validate_evidence(root, review)
@@ -81,10 +86,20 @@ def validate_pdf(
             or [p["page"] for p in bundle["pages"]] != list(range(1, len(pdf.pages) + 1))
         ):
             raise ValueError("ocr_provenance")
-        pages = [p["text"] for p in bundle["pages"][review.page - 1 : last]]
+
+        def page(n: int) -> str:
+            return str(bundle["pages"][n - 1]["text"])
     else:
-        pages = [legal_page(pdf.pages[i].extract_text()) for i in range(review.page - 1, last)]
-    validate_pages(review, pages)
+
+        def page(n: int) -> str:
+            return legal_page(pdf.pages[n - 1].extract_text())
+
+    validate_pages(
+        review,
+        [page(i) for i in range(review.page, last + 1)],
+        previous=page(review.page - 1) if review.page > 1 else "",
+        following=page(last + 1) if last < len(pdf.pages) else None,
+    )
 
 
 def validate_evidence(root: Path, review: Provision) -> None:
@@ -108,44 +123,105 @@ def validate_evidence(root: Path, review: Provision) -> None:
                 raise ValueError("unbound_approval")
 
 
-def validate_pages(review: Provision, pages: list[str]) -> None:
-    normalized = [" ".join(t.split()) for t in pages]
-    text = " ".join(normalized)
-    excerpt = " ".join(review.excerpt.split())
-    start = text.find(excerpt)
+ARTICLE = re.compile(r"^(Điều [1-9]\d*[a-z]?)\.[ \t]+(?=[^\W\d_])", re.M)
+PARAGRAPH = re.compile(r"(?:^|(?<=[.;:] ))([1-9]\d*)\.(?=\s)", re.M)
+POINT = re.compile(r"(?<!điểm )(?<!\S)([a-zđ])\)(?=\s)", re.I)
+
+
+def validate_pages(
+    review: Provision, pages: list[str], *, previous: str = "", following: str | None = None
+) -> None:
+    """Adjacent pages prove boundaries only. Never cite text outside the declared span."""
+
+    def lines(value: str) -> str:
+        return "\n".join(clean(line) for line in value.splitlines() if line.strip())
+
+    normalized = [lines(t) for t in pages]
+    text = "\n".join(normalized)
+    excerpt = clean(review.excerpt)
+    # Preserve physical line starts for article anchors. Each separator occupies
+    # one character, so offsets also apply to the whitespace-normalized excerpt.
+    flat = clean(text)
+    start = flat.find(excerpt)
     if (
         len(pages) != (review.last_page or review.page) - review.page + 1
         or not all(normalized)
         or start < 0
-        or text.count(excerpt) != 1
+        or flat.count(excerpt) != 1
         or start >= len(normalized[0])
         or start + len(excerpt) <= len(text) - len(normalized[-1])
     ):
         raise ValueError("page_mismatch")
-    # Do not cross into a second article within a single approved unit.
-    headings = list(re.finditer(r"(?:^|\s)(Điều [0-9]+[a-z]?)\.(?=\s)", excerpt))
+    prefix = lines(previous) + "\n"
+    source_text = prefix + text
+    if following is not None:
+        # An unreadable neighbor does not establish the end of a provision.
+        source_text += "\n" + (lines(following) or "<unknown>")
+    start += len(prefix)
+    end = start + len(excerpt)
     article, *parts = review.article.split(", ")
-    preceding = re.findall(r"(?:^|\s)(Điều [0-9]+[a-z]?)\.(?=\s)", text[:start])
+    headings = list(ARTICLE.finditer(source_text))
+    anchors = [h for h in headings if h.start() <= start]
     if (
-        len(headings) > 1
-        or (headings and headings[0][1] != article)
-        or (not headings and preceding and preceding[-1] != article)
+        not anchors
+        or anchors[-1][1] != article
+        or len(re.findall(r"(?<!\S)Điều \d+[a-z]?\.\s", excerpt)) > 1
     ):
         raise ValueError("article_mismatch")
-    if parts == ["khoản 1 và 2"]:
-        markers = re.findall(r"(?<!Điều )(?<!năm )\b([1-9][0-9]*)\.\s", excerpt)
-        if markers != ["1", "2"]:
-            raise ValueError("paragraph_mismatch")
-    elif parts:
-        paragraph = parts[0].split()[-1]
-        marker = re.search(r"(?<!Điều )\b([1-9][0-9]*)\.\s", excerpt)
-        if len(parts) == 1 and (not marker or marker[1] != paragraph):
-            raise ValueError("paragraph_mismatch")
-        if len(parts) == 2:
-            point = parts[1].split()[-1]
-            before = re.findall(r"(?<!Điều )\b([1-9][0-9]*)\.\s", text[:start])
-            if not excerpt.startswith(point + ") ") or (before and before[-1] != paragraph):
-                raise ValueError("point_mismatch")
+    anchor = anchors[-1]
+    if re.search(r"(?<!\S)Điều \d+[a-z]?\.\s", source_text[anchor.end() : start]):
+        raise ValueError("ambiguous_article")
+    limit = next((h.start() for h in headings if h.start() > anchor.start()), len(source_text))
+    body = source_text[anchor.end() : limit]
+    if end > limit:
+        raise ValueError("article_mismatch")
+    if not parts:
+        if start != anchor.start():
+            raise ValueError("article_mismatch")
+    else:
+        # A title and the first numbered paragraph may share one physical line.
+        markers = {m.start(): m[1] for m in PARAGRAPH.finditer(body)}
+        inline = re.search(r"(?<!\S)([1-9]\d*)\.(?=\s)", body.split("\n", 1)[0])
+        if inline:
+            markers[inline.start()] = inline[1]
+        positions = [(anchor.end() + pos, markers[pos]) for pos in sorted(markers)]
+        numbers = parts[0].removeprefix("khoản ").split(" và ")
+        # Numbering may restart in a footnote quoting another act after
+        # the next paragraph. It must not override the cited paragraph.
+        matches = [i for i, (pos, n) in enumerate(positions) if pos < end and n == numbers[0]]
+        point = len(parts) == 2
+        error = "point_mismatch" if point else "paragraph_mismatch"
+        if len(matches) != 1:
+            raise ValueError(error)
+        i = matches[0]
+        after = i + len(numbers)
+        if [n for _, n in positions[i:after]] != numbers:
+            raise ValueError(error)
+        begin = positions[i][0]
+        if after < len(positions):
+            limit = positions[after][0]
+            if int(positions[after][1]) != int(numbers[-1]) + 1:
+                raise ValueError(error)
+        if point:
+            pts = list(POINT.finditer(source_text, begin, limit))
+            wanted = parts[1].split()[-1]
+            indexes = [j for j, p in enumerate(pts) if p[1] == wanted]
+            if len(indexes) != 1:
+                raise ValueError(error)
+            j = indexes[0]
+            begin = pts[j].start()
+            if j + 1 < len(pts):
+                limit = pts[j + 1].start()
+        if start != begin and not (not point and i == 0 and start == anchor.start()):
+            raise ValueError(error)
+        if end > limit:
+            raise ValueError(error)
+        for exception in re.findall(r"\btrừ [^.]+", excerpt, re.I):
+            refs = re.findall(r"\bkhoản (\d+)(?!\d)(?! Điều \d)", exception, re.I)
+            if any(ref not in numbers for ref in refs):
+                raise ValueError("incomplete_exception")
+    if source_text[end:limit].strip() or not excerpt.endswith((".", ";")):
+        raise ValueError("incomplete_provision")
 
 
 def pin_parts(

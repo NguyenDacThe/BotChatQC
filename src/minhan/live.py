@@ -30,6 +30,7 @@ from minhan.domain import (
     ServiceError,
 )
 from minhan.kb import EMBEDDING, clean, digest, passages, plain, source
+from minhan.legal_intent import internal_subject, supports_question
 from minhan.manifest import ValidatedCorpus, ValidatedDocument, validate
 from minhan.ragflow import RAGFlowGateway, check_envelope, document_pages, read_json
 from minhan.release import Release, select_versions, verify_provision
@@ -736,9 +737,15 @@ class Runtime:
             return refusal
         citations = []
         texts = []
+        reviews = {f.law.key: f.law for f in self.release.files if f.law}
         for idx in indices:
             option = choices[idx]
             m = option.evidence.mapping
+            if m.provision_key:
+                if not supports_question(reviews[m.provision_key], pair.get(True, question_clean)):
+                    return refusal
+            elif pair and not internal_subject(pair[False], option.heading + " " + option.text):
+                return refusal
             d = documents[m.logical_id]
             expired = (
                 f" Hết hiệu lực từ {(d.effective_to + timedelta(days=1)):%d/%m/%Y}."

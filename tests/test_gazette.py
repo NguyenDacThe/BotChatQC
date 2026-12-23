@@ -61,7 +61,7 @@ def test_table_and_citation_across_running_heads() -> None:
     assert r
     a, b = r.excerpt.split("Không áp dụng")
     pages = [legal_page(header + " 57\n" + a), legal_page("58 " + header + "\nKhông áp dụng" + b)]
-    validate_pages(r, pages)
+    validate_pages(r, pages, previous="Điều 3. Hồ sơ")
     with pytest.raises(ValueError, match="page_mismatch"):
         validate_pages(r, pages[:1])
 
