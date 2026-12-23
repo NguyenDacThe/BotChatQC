@@ -50,7 +50,7 @@ from minhan.domain import (
 )
 from minhan.security import Account
 
-SCHEMA_REVISION = "0005_law_qc"
+SCHEMA_REVISION = "0006_provisions"
 metadata = MetaData(
     naming_convention={
         "ix": "ix_%(table_name)s_%(column_0_name)s",
@@ -232,6 +232,18 @@ ingestion_jobs = Table(
             "indexed_review",
         ),
     ),
+)
+
+# A derivative never replaces the original catalog version or its mapping.
+provisions = Table(
+    "provision_mapping",
+    metadata,
+    Column("job_key", String(128), ForeignKey("ingestion_jobs.idempotency_key"), primary_key=True),
+    Column("dataset_id", String(128), nullable=False),
+    Column("document_id", String(128), nullable=False, unique=True),
+    Column("source_name", Text, nullable=False),
+    Column("chunk_pin", String(64)),
+    Column("release_pin", String(64)),
 )
 
 request_trace = Table(

@@ -18,7 +18,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncConnection
 
 from minhan.config import RAGFLOW_TAG, Settings
-from minhan.db import engine_for, mappings, versions
+from minhan.db import engine_for, mappings, provisions, versions
 from minhan.db import ingestion_jobs as jobs
 from minhan.domain import GROUPS
 from minhan.kb import (
@@ -120,9 +120,11 @@ async def upload(
     d: ValidatedDocument,
     blob: bytes,
     known: str | None,
+    *,
+    derivative: str | None = None,
 ) -> dict[str, Any]:
     path = f"{BASE}/{ds}/documents"
-    name = filename(d)
+    name = derivative or filename(d)
     docs = await inventory(c, ds, names)
     if name not in docs:
         if known:
@@ -306,6 +308,15 @@ async def run(settings: Settings, mode: str) -> None:
                     v = by_key[d.record_id]
                     ds = ids[d.bucket]
                     names = {filename(x) for x in corpus.documents if x.bucket == d.bucket}
+                    names.update(
+                        (
+                            await conn.execute(
+                                select(provisions.c.source_name).where(
+                                    provisions.c.dataset_id == ds
+                                )
+                            )
+                        ).scalars()
+                    )
                     blob = source(settings.dataset_root, d)
                     prior = (
                         await conn.execute(select(mappings).where(mappings.c.version_id == v))

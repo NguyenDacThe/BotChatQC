@@ -24,7 +24,7 @@ from minhan.chat import BOT_VERSION, ChatReply, FixturePipeline
 from minhan.config import Settings
 from minhan.db import PostgresRepository, engine_for, request_trace
 from minhan.domain import NEUTRAL_REFUSAL, PERSONAS, ErrorCode, Persona, Principal, ServiceError
-from minhan.live import USAGE, Runtime
+from minhan.live import STAGE, STAGES, USAGE, Runtime
 from minhan.readiness import probe_database, probe_ragflow
 from minhan.security import AuthService, Repository, hash_token
 
@@ -360,6 +360,8 @@ def create_app(
         if pipeline is None:
             start = monotonic()
             USAGE.set(None)
+            STAGE.set("authorization")
+            STAGES.set({})
             outcome = "unavailable"
             try:
                 if not runtime or not isinstance(access.repo, PostgresRepository):
@@ -373,7 +375,29 @@ def create_app(
                 )
                 outcome = "ok" if result.status == "answered" else "declined"
                 return result
+            except (TimeoutError, httpx.TimeoutException, asyncio.CancelledError):
+                outcome = "timeout"
+                raise
+            except ServiceError as error:
+                logging.getLogger("minhan.qc.stages").warning(
+                    "trace=%s stage=%s code=%s",
+                    request.state.request_id,
+                    STAGE.get(),
+                    error.code.value,
+                )
+                if error.code == ErrorCode.TIMEOUT:
+                    outcome = "timeout"
+                raise
             finally:
+                times = STAGES.get()
+                if outcome in ("timeout", "unavailable"):
+                    logging.getLogger("minhan.qc.stages").warning(
+                        "trace=%s stage=%s outcome=%s ms=%s",
+                        request.state.request_id,
+                        STAGE.get(),
+                        outcome,
+                        times,
+                    )
                 usage = USAGE.get()
                 if isinstance(access.repo, PostgresRepository):
                     async with access.repo.transaction() as conn:
@@ -383,6 +407,10 @@ def create_app(
                                 user_id=access.principal.user_id,
                                 profile_id=config.profile_id,
                                 outcome=outcome,
+                                auth_ms=times.get("authorization"),
+                                retrieval_ms=times.get("retrieval"),
+                                generation_ms=times.get("generation"),
+                                verification_ms=times.get("verification"),
                                 input_tokens=usage[0] if usage else None,
                                 output_tokens=usage[1] if usage else None,
                                 total_ms=int((monotonic() - start) * 1000),

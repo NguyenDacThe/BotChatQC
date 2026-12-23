@@ -1,18 +1,65 @@
 """An offline reviewer pins the complete QA receipt, including the observed chunk hashes."""
 
-from datetime import date
-from typing import Literal
+import hashlib
+from datetime import date, timedelta
+from typing import Annotated, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncConnection
 
-from minhan.db import documents, mappings, policy, versions
+from minhan.db import acl, documents, mappings, policy, provisions, versions
 from minhan.db import ingestion_jobs as jobs
-from minhan.domain import AuthorizedScope, ErrorCode, ServiceError
+from minhan.domain import PERSONAS, AuthorizedScope, ErrorCode, ServiceError
 from minhan.kb import PROFILE, acl_hash, digest, job_key
 from minhan.manifest import ValidatedCorpus, ValidatedDocument
+
+Hash = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
+
+
+class Provision(BaseModel):
+    """Operator-pinned single-page extract. Includes both human decisions and applicability evidence."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, str_strip_whitespace=True)
+    record: str
+    original: Hash
+    derivative: Hash
+    ocr_sha256: Hash | None = None
+    page: int = Field(gt=0, strict=True)
+    article: str = Field(pattern=r"^Điều [0-9]+[a-z]?(, khoản [0-9]+)?$")
+    excerpt: str = Field(min_length=16, max_length=1000)
+    effective: date
+    until: date | None
+    as_of: date
+    amendment_review: Hash
+    transition_review: Hash
+    page_review: Hash
+    approval: Hash
+
+    @property
+    def key(self) -> str:
+        return digest([PROFILE, self.model_dump(mode="json")])
+
+    @property
+    def name(self) -> str:
+        return f"law-{self.key}.txt"
+
+    @property
+    def locator(self) -> str:
+        return f"{self.article}, trang PDF {self.page}"
+
+    def covers(self, d: ValidatedDocument, day: date) -> bool:
+        return (
+            d.kind == "PUBLIC_LAW"
+            and d.status == "LEGAL_REVIEW_REQUIRED"
+            and d.bucket != "G-LOCK"
+            and self.record == d.record_id
+            and self.original == d.sha256
+            and self.effective <= day == self.as_of
+            and (self.until is None or day < self.until)
+            and self.derivative == hashlib.sha256(self.excerpt.encode()).hexdigest()
+        )
 
 
 class CheckedFile(BaseModel):
@@ -24,6 +71,10 @@ class CheckedFile(BaseModel):
     name: str
     chunks: dict[str, str]
     anchors: Literal[True]
+    law: Provision | None = None
+
+    def key(self, d: ValidatedDocument) -> str:
+        return self.law.key if self.law else job_key(d)
 
 
 class Release(BaseModel):
@@ -35,10 +86,28 @@ class Release(BaseModel):
 
     @property
     def fingerprint(self) -> str:
-        return digest(self.model_dump(mode="json"))
+        return digest(self.model_dump(mode="json", exclude_none=True))
 
-    def check(self, corpus: ValidatedCorpus, pin: str) -> None:
-        expected = {d.record_id for d in corpus.documents if eligible(d)}
+    @property
+    def laws(self) -> dict[str, Provision]:
+        return {f.record: f.law for f in self.files if f.law}
+
+    def check(self, corpus: ValidatedCorpus, pin: str, as_of: date | None = None) -> None:
+        laws = self.laws
+        docs = {d.record_id: d for d in corpus.documents}
+        for f in self.files:
+            if f.law and (
+                not as_of
+                or f.record not in docs
+                or not f.law.covers(docs[f.record], as_of)
+                or f.name != f.law.name
+                or len(f.chunks) != 1
+                or list(f.chunks.values()) != [digest(f.law.excerpt)]
+            ):
+                raise ValueError("invalid_law_review")
+        expected = {
+            d.record_id for d in corpus.documents if eligible(d, laws.get(d.record_id), as_of)
+        }
         if (
             self.profile != PROFILE
             or self.manifest != corpus.input_sha256
@@ -66,7 +135,9 @@ class Release(BaseModel):
                 raise ServiceError(ErrorCode.STALE_SCOPE)
 
 
-def eligible(d: ValidatedDocument) -> bool:
+def eligible(d: ValidatedDocument, law: Provision | None = None, day: date | None = None) -> bool:
+    if law:
+        return day is not None and law.covers(d, day)
     return (
         d.kind == "SYNTHETIC_INTERNAL"
         and d.bucket != "G-LOCK"
@@ -75,10 +146,15 @@ def eligible(d: ValidatedDocument) -> bool:
 
 
 def select_versions(
-    corpus: ValidatedCorpus, as_of: date, historical: bool
+    corpus: ValidatedCorpus, as_of: date, historical: bool, release: Release | None = None
 ) -> dict[str, ValidatedDocument]:
     result = {}
     for d in corpus.documents:
+        if release and not historical and d.record_id in release.laws:
+            if not eligible(d, release.laws[d.record_id], as_of) or d.doc_id in result:
+                raise ValueError("invalid_law_review")
+            result[d.doc_id] = d
+            continue
         if not eligible(d) or not d.effective_from or d.effective_from > as_of:
             continue
         if historical:
@@ -101,20 +177,77 @@ async def publish(
     *,
     withdraw: bool = False,
 ) -> None:
-    release.check(corpus, pin)
+    if not conn.in_transaction():
+        raise ValueError("transaction_required")
+    async with conn.begin_nested():
+        await _publish(conn, corpus, release, pin, as_of, withdraw)
+
+
+async def _publish(
+    conn: AsyncConnection,
+    corpus: ValidatedCorpus,
+    release: Release,
+    pin: str,
+    as_of: date,
+    withdraw: bool,
+) -> None:
+    release.check(corpus, pin, as_of)
     state = (await conn.execute(select(policy).with_for_update())).one()
     if state.corpus_version != release.manifest or state.as_of != as_of:
         raise ValueError("stale_policy")
+    rules = {
+        (r.logical_id, r.persona_id): (r.allowed, r.epoch)
+        for r in await conn.execute(select(acl).with_for_update())
+    }
+    if not withdraw and (
+        state.epoch != 1
+        or rules != {(d.doc_id, p): (p in d.allowed, 1) for d in corpus.documents for p in PERSONAS}
+    ):
+        raise ValueError("stale_acl")
+    # Roll back to an internal-only receipt by retiring previous derived mappings.
+    active = select(provisions.c.job_key).where(provisions.c.release_pin.is_not(None))
+    await conn.execute(
+        update(jobs).where(jobs.c.idempotency_key.in_(active)).values(stage="indexed_review")
+    )
+    await conn.execute(
+        update(provisions).where(provisions.c.release_pin.is_not(None)).values(release_pin=None)
+    )
     current = select_versions(corpus, as_of, False)
+    if not withdraw:
+        registered = {
+            (r.logical_id, r.bucket, r.kind)
+            for r in await conn.execute(select(documents).with_for_update())
+        }
+        if registered != {(d.doc_id, d.bucket, d.kind) for d in corpus.documents}:
+            raise ValueError("stale_catalog")
     docs = {d.record_id: d for d in corpus.documents}
     for f in release.files:
         d = docs[f.record]
+        if f.law:
+            if withdraw:
+                continue
+            await verify_provision(conn, f, d, None)
+            if not withdraw:
+                await conn.execute(
+                    update(jobs).where(jobs.c.idempotency_key == f.law.key).values(stage="verified")
+                )
+                await conn.execute(
+                    update(provisions)
+                    .where(provisions.c.job_key == f.law.key)
+                    .values(release_pin=pin)
+                )
+            continue
         row = (
             await conn.execute(
                 select(mappings)
                 .join(versions)
                 .where(
                     versions.c.logical_id == d.doc_id,
+                    versions.c.config_fingerprint == release.manifest,
+                    versions.c.effective_status == d.status,
+                    versions.c.effective_from == d.effective_from,
+                    versions.c.effective_to
+                    == (d.effective_to + timedelta(days=1) if d.effective_to else None),
                     versions.c.sha256 == d.sha256,
                     versions.c.version_label == d.version,
                     mappings.c.version_id == f.version_id,
@@ -159,3 +292,42 @@ async def publish(
                     active=not withdraw, current_version_id=None if withdraw else row.version_id
                 )
             )
+
+
+async def verify_provision(
+    conn: AsyncConnection, f: CheckedFile, d: ValidatedDocument, pin: str | None
+) -> None:
+    if not f.law:
+        raise ValueError("missing_review")
+    stmt = (
+        select(provisions.c.job_key)
+        .join(jobs, jobs.c.idempotency_key == provisions.c.job_key)
+        .join(versions, versions.c.version_id == jobs.c.version_id)
+        .join(mappings, mappings.c.version_id == versions.c.version_id)
+        .join(documents, documents.c.logical_id == versions.c.logical_id)
+        .where(
+            provisions.c.release_pin == pin,
+            provisions.c.job_key == f.law.key,
+            jobs.c.stage == ("verified" if pin else "indexed_review"),
+            jobs.c.version_id == f.version_id,
+            mappings.c.dataset_id == f.dataset_id,
+            mappings.c.document_id != f.document_id,
+            mappings.c.bucket == d.bucket,
+            ~mappings.c.active,
+            ~versions.c.active,
+            ~documents.c.active,
+            documents.c.bucket == d.bucket,
+            documents.c.kind == d.kind,
+            versions.c.logical_id == d.doc_id,
+            versions.c.sha256 == d.sha256,
+            versions.c.version_label == d.version,
+            versions.c.effective_status == d.status,
+            versions.c.config_fingerprint == select(policy.c.corpus_version).scalar_subquery(),
+            provisions.c.dataset_id == f.dataset_id,
+            provisions.c.document_id == f.document_id,
+            provisions.c.source_name == f.name,
+            provisions.c.chunk_pin == digest(f.chunks),
+        )
+    )
+    if not await conn.scalar(stmt if pin else stmt.with_for_update()):
+        raise ValueError("stale_provision")

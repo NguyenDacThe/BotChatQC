@@ -237,8 +237,10 @@ class RAGFlowGateway:
         self.transport = transport
         self.release = release
 
-    async def tables(self, scope: AuthorizedScope, first: Evidence) -> tuple[Evidence, ...]:
-        """Expand only the top document, validating the entire page against QC pins."""
+    async def neighbors(
+        self, scope: AuthorizedScope, first: Evidence, *, tables: bool
+    ) -> tuple[Evidence, ...]:
+        """Expand one authorized document, validating the entire page against QC pins."""
         m = first.mapping
         s = self.settings
         if (
@@ -284,7 +286,9 @@ class RAGFlowGateway:
                     ):
                         raise ValueError
                 return tuple(
-                    Evidence(m, r["id"], r["content"]) for r in rows if "<table" in r["content"]
+                    Evidence(m, r["id"], r["content"])
+                    for r in rows
+                    if ("<table" in r["content"]) == tables
                 )
             except (ValueError, KeyError, TypeError):
                 raise ServiceError(ErrorCode.UNSAFE_RESPONSE) from None
