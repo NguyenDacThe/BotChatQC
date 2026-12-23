@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import re
+import unicodedata
 import xml.etree.ElementTree as ET
 from collections.abc import Iterable
 from pathlib import Path
@@ -64,6 +65,18 @@ def source(root: Path, d: ValidatedDocument) -> bytes:
 
 def clean(text: str) -> str:
     return " ".join(text.split())
+
+
+def legal_page(text: str) -> str:
+    """Keep row breaks and legal numbering. Only strip a complete gazette running head."""
+    normalized = unicodedata.normalize("NFC", text).replace("\r\n", "\n")
+    header = r"CÔNG BÁO/Số [0-9]+(?:-VBHN| \+ [0-9]+)?/Ngày \d{1,2}-\d{1,2}-\d{4}"
+    return re.sub(
+        rf"^\s*(?:\d+\s+{header}|{header}\s+\d+)[ \t]*\n",
+        "",
+        normalized,
+        count=1,
+    ).strip()
 
 
 def passages(blob: bytes, suffix: str) -> list[str]:

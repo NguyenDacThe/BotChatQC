@@ -19,14 +19,23 @@ from sqlalchemy import select, text, update
 from sqlalchemy.ext.asyncio import AsyncConnection
 
 from minhan.config import Settings
-from minhan.db import engine_for, mappings, provisions, versions
+from minhan.db import engine_for, mappings, policy, provisions, versions
 from minhan.db import ingestion_jobs as jobs
-from minhan.kb import digest, source
+from minhan.kb import digest, job_key, legal_page, source
 from minhan.live import ATTACK
 from minhan.manifest import ValidatedDocument, safe_path, validate
 from minhan.release import CheckedFile, Provision, Release
 from minhan.reserve import reserve
-from scripts.ingest import BASE, api, filename, identifier, inventory, poll, save_receipt, upload
+from scripts.ingest import (
+    BASE,
+    api,
+    identifier,
+    inventory,
+    inventory_name,
+    poll,
+    save_receipt,
+    upload,
+)
 
 
 def validate_review(root: Path, d: ValidatedDocument, review: Provision, s: Settings) -> None:
@@ -49,7 +58,7 @@ def validate_review(root: Path, d: ValidatedDocument, review: Provision, s: Sett
             raise ValueError("ocr_provenance")
         pages = [p["text"] for p in bundle["pages"][review.page - 1 : last]]
     else:
-        pages = [pdf.pages[i].extract_text() for i in range(review.page - 1, last)]
+        pages = [legal_page(pdf.pages[i].extract_text()) for i in range(review.page - 1, last)]
     validate_pages(review, pages)
     for pin in (
         review.approval,
@@ -153,14 +162,24 @@ async def stage(
             .where(
                 versions.c.logical_id == d.doc_id,
                 versions.c.version_label == d.version,
-                versions.c.sha256 == d.sha256,
+                versions.c.sha256 == d.registry_sha256,
                 mappings.c.bucket == d.bucket,
+                mappings.c.source_name == inventory_name(d),
                 ~mappings.c.active,
                 ~versions.c.active,
             )
         )
     ).one()
     ds = identifier(original.dataset_id)
+    if d.archived_sha256 and not await conn.scalar(
+        select(jobs.c.job_id).where(
+            jobs.c.version_id == original.version_id,
+            jobs.c.idempotency_key == job_key(d),
+            jobs.c.stage == "quarantined",
+            jobs.c.error_code == "provision_only",
+        )
+    ):
+        raise ValueError("missing_revision")
     names.update(
         (
             await conn.execute(
@@ -300,13 +319,15 @@ async def run(
             if not await conn.scalar(text("select pg_try_advisory_lock(6202601)")):
                 raise ValueError("import_in_progress")
             try:
+                if await conn.scalar(select(policy.c.corpus_version)) != corpus.input_sha256:
+                    raise ValueError("stale_policy")
                 f = await stage(
                     conn,
                     client,
                     s,
                     d,
                     review,
-                    {filename(x) for x in corpus.documents if x.bucket == d.bucket},
+                    {inventory_name(x) for x in corpus.documents if x.bucket == d.bucket},
                 )
                 candidate = base.revise(f)
                 candidate.check(corpus, candidate.fingerprint, s.policy_as_of)

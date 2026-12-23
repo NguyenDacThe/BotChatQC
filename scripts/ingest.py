@@ -101,6 +101,13 @@ def filename(d: ValidatedDocument) -> str:
     return f"{d.doc_id}-v{d.version}-{d.sha256[:16]}{d.source.suffix}"
 
 
+def inventory_name(d: ValidatedDocument) -> str:
+    """A quarantined scan remains physically present, never a new search target."""
+    if d.archived_sha256:
+        return f"{d.doc_id}-v{d.version}-{d.archived_sha256[:16]}{d.source.suffix}"
+    return filename(d)
+
+
 async def inventory(c: httpx.AsyncClient, ds: str, names: set[str]) -> dict[str, Any]:
     async def fetch(page: int) -> dict[str, Any]:
         data: dict[str, Any] = await api(
@@ -127,6 +134,8 @@ async def upload(
     derivative: str | None = None,
 ) -> dict[str, Any]:
     path = f"{BASE}/{ds}/documents"
+    if d.archived_sha256 and not derivative:
+        raise ValueError("provision_only")
     name = derivative or filename(d)
     docs = await inventory(c, ds, names)
     if name not in docs:
@@ -303,6 +312,9 @@ async def run(settings: Settings, mode: str) -> None:
                 checks: list[CheckedFile] = []
                 ordered = sorted(corpus.documents, key=lambda d: d.record_id not in PILOT)
                 for d in ordered:
+                    if d.archived_sha256:
+                        print(d.record_id, "provision_only")
+                        continue
                     if d.record_id not in PILOT:
                         if mode not in ("parse-all", "parse-queue", "collect"):
                             continue
@@ -319,7 +331,7 @@ async def run(settings: Settings, mode: str) -> None:
                             raise ValueError("pilot_approval_required")
                     v = by_key[d.record_id]
                     ds = ids[d.bucket]
-                    names = {filename(x) for x in corpus.documents if x.bucket == d.bucket}
+                    names = {inventory_name(x) for x in corpus.documents if x.bucket == d.bucket}
                     names.update(
                         (
                             await conn.execute(

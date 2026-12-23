@@ -9,7 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncConnection
 
-from minhan.db import acl, documents, mappings, policy, provisions, versions
+from minhan.db import acl, documents, mappings, policy, provisions, registry_pin, versions
 from minhan.db import ingestion_jobs as jobs
 from minhan.domain import PERSONAS, AuthorizedScope, ErrorCode, ServiceError
 from minhan.kb import PROFILE, acl_hash, clean, digest, job_key
@@ -356,7 +356,7 @@ async def _publish(
                 .join(versions)
                 .where(
                     versions.c.logical_id == d.doc_id,
-                    versions.c.config_fingerprint == release.manifest,
+                    versions.c.config_fingerprint == corpus.registry_pin,
                     versions.c.effective_status == d.status,
                     versions.c.effective_from == d.effective_from,
                     versions.c.effective_to
@@ -432,10 +432,10 @@ async def verify_provision(
             documents.c.bucket == d.bucket,
             documents.c.kind == d.kind,
             versions.c.logical_id == d.doc_id,
-            versions.c.sha256 == d.sha256,
+            versions.c.sha256 == d.registry_sha256,
             versions.c.version_label == d.version,
             versions.c.effective_status == d.status,
-            versions.c.config_fingerprint == select(policy.c.corpus_version).scalar_subquery(),
+            versions.c.config_fingerprint == select(registry_pin).scalar_subquery(),
             provisions.c.dataset_id == f.dataset_id,
             provisions.c.document_id == f.document_id,
             provisions.c.source_name == f.name,

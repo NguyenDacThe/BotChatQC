@@ -5,7 +5,7 @@ import re
 import stat
 import sys
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date
 from pathlib import Path, PurePosixPath
 from zipfile import BadZipFile, ZipFile
@@ -46,6 +46,25 @@ PINS = {
 }
 
 
+# Accept either complete revision, never a mix of management files.
+GAZETTE_PINS = {
+    **PINS,
+    "original_catalog.csv": PINS[MANIFEST],
+    "Danh_muc_tai_lieu.csv": "36d7027f7ba93ebe86d835d0d464b15a07ea7f86430a38dbe9c7a3fdb5ed68a8",
+    "Danh_muc_tai_lieu.xlsx": "216bbdfa162f98a95de48c3a4296e193a38a4c7819d14b222745c9320df2dca2",
+    "acl_policy_draft.json": "afaa36aba58f65a9f7009e68cb4869bda06f0a1f8d614795d68f511850714604",
+    "legal_sources.csv": "7e688444c0199ed7442edb704899ea16d10d71d83a57f306b071efb0d1fe9b18",
+}
+
+
+def manifest_hash(pins: dict[str, str]) -> str:
+    return hashlib.sha256("".join(pins.values()).encode()).hexdigest()
+
+
+ORIGINAL = manifest_hash(PINS)
+GAZETTE = manifest_hash(GAZETTE_PINS)
+
+
 class ManifestError(ValueError):
     """Only static, sanitized identifiers are included in error messages."""
 
@@ -65,6 +84,11 @@ class ValidatedDocument:
     version: str = "1.0"
     effective_to: date | None = None  # inclusive in the catalog
     status: str = "CURRENT"
+    archived_sha256: str | None = None
+
+    @property
+    def registry_sha256(self) -> str:
+        return self.archived_sha256 or self.sha256
 
     @property
     def record_id(self) -> str:
@@ -75,6 +99,10 @@ class ValidatedDocument:
 class ValidatedCorpus:
     documents: tuple[ValidatedDocument, ...] = field(repr=False)
     input_sha256: str
+
+    @property
+    def registry_pin(self) -> str:
+        return ORIGINAL if self.input_sha256 == GAZETTE else self.input_sha256
 
     @property
     def allow(self) -> int:
@@ -263,10 +291,13 @@ def _record(row: Row, matrix: Row, law: Row | None, root: Path) -> ValidatedDocu
 def _validate(root: Path) -> ValidatedCorpus:
     if any(_is_link(p) for p in (*reversed(root.parents), root)):
         raise ManifestError("unsafe_path")
-    inputs = {name: safe_path(root, PurePosixPath(MANAGEMENT, name)) for name in PINS}
     # Parse only the pinned workbook, with no external links or formula execution.
-    if checksum(inputs["Danh_muc_tai_lieu.xlsx"]) != PINS["Danh_muc_tai_lieu.xlsx"]:
+    book = "Danh_muc_tai_lieu.xlsx"
+    workbook = checksum(safe_path(root, PurePosixPath(MANAGEMENT, book)))
+    pins = GAZETTE_PINS if workbook == GAZETTE_PINS[book] else PINS
+    if workbook != pins[book]:
         raise ManifestError("workbook_integrity")
+    inputs = {name: safe_path(root, PurePosixPath(MANAGEMENT, name)) for name in pins}
     rows = _indexed_csv(inputs[MANIFEST], "record_id", {"record_id", "doc_id"})
     matrix = _indexed_csv(
         inputs["document_persona_matrix.csv"],
@@ -318,6 +349,14 @@ def _validate(root: Path) -> ValidatedCorpus:
     if any(draft["documents"][k] != {f: r[f] for f in fields} for k, r in rows.items()):
         raise ManifestError("draft_conflict")
     records = {k: _record(r, matrix[k], laws.get(k), root) for k, r in rows.items()}
+    if pins is GAZETTE_PINS:
+        original = _indexed_csv(inputs["original_catalog.csv"], "record_id", {"sha256"})
+        for k, d in records.items():
+            prior_sha = original[k]["sha256"]
+            if prior_sha != d.sha256:
+                if d.kind != "PUBLIC_LAW":
+                    raise ManifestError("unexpected_source_revision")
+                records[k] = replace(d, archived_sha256=prior_sha)
     docs = tuple(records.values())
     for logical_id in ("TL-002", "TL-003"):
         old, new = records[logical_id + "@1.0"], records[logical_id + "@2.0"]
@@ -347,10 +386,10 @@ def _validate(root: Path) -> ValidatedCorpus:
         or Counter(d.bucket for d in docs) != BUCKET_COUNTS
     ):
         raise ManifestError("corpus_distribution")
-    if any(checksum(inputs[k]) != v for k, v in PINS.items()):
+    if any(checksum(inputs[k]) != v for k, v in pins.items()):
         raise ManifestError("release_integrity")
     check_excel(inputs["Danh_muc_tai_lieu.xlsx"], (rows, matrix, people, multi))
-    return ValidatedCorpus(docs, hashlib.sha256("".join(PINS.values()).encode()).hexdigest())
+    return ValidatedCorpus(docs, manifest_hash(pins))
 
 
 def validate(root: Path) -> ValidatedCorpus:
