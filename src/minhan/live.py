@@ -53,6 +53,22 @@ class Passage:
     cells: str = ""
 
 
+def describe_cell(header: str, value: str) -> str:
+    """Expand unambiguous paired columns and short inclusive bands for selection."""
+    label = re.fullmatch(r"(.+?) ([A-Z]) / ([A-Z])( .+)?", header)
+    amounts = re.fullmatch(r"([0-9.]+) / ([0-9.]+)", value)
+    if label and amounts and label[2] != label[3]:
+        return " | ".join(
+            f"{label[1]} {key}{label[4] or ''} = {amount}"
+            for key, amount in zip((label[2], label[3]), amounts.groups(), strict=True)
+        )
+    band = re.fullmatch(r"([A-Z])([1-9][0-9]?)–\1([1-9][0-9]?)", value)
+    if band and 0 < int(band[3]) - int(band[2]) <= 9:
+        members = ", ".join(f"{band[1]}{n}" for n in range(int(band[2]), int(band[3]) + 1))
+        return f"{header} = {value} ({members})"
+    return f"{header} = {value}"
+
+
 def options(evidence: Evidence, lines: list[str]) -> list[Passage]:
     # Bounded expansion from the checksum-pinned original for split articles.
     # Tables always require the entire header and row in this chunk.
@@ -103,7 +119,7 @@ def options(evidence: Evidence, lines: list[str]) -> list[Passage]:
                         values = re.findall(r"<td(?: [^>]*)?>(.*?)</td>", tr, re.I | re.S)
                         if values and len(headers) == len(values):
                             pairs[plain(tr)] = " | ".join(
-                                plain(h) + " = " + plain(v)
+                                describe_cell(plain(h), plain(v))
                                 for h, v in zip(headers, values, strict=True)
                             )
                     for row in lines[cursor:]:

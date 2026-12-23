@@ -447,3 +447,16 @@ def test_law_qc_requires_all_three_article_locators() -> None:
         check_legal_anchors([], ["Dieu 1. Muc dich"])
     with pytest.raises(ValueError, match="scan_reference_required"):
         check_legal_anchors([], titles)
+
+
+def test_table_selection_keeps_order_units_and_bounds() -> None:
+    from minhan.live import describe_cell
+
+    assert (
+        describe_cell("Chi X / Y mỗi tháng", "100 / 250")
+        == "Chi X mỗi tháng = 100 | Chi Y mỗi tháng = 250"
+    )
+    assert describe_cell("Cấp", "B4–B6") == "Cấp = B4–B6 (B4, B5, B6)"
+    for v in ("B6–B4", "B4–C8", "B1–B90", "3/4"):
+        assert describe_cell("Cấp", v) == "Cấp = " + v
+    assert describe_cell("Chi X / Y", "100") == "Chi X / Y = 100"
