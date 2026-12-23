@@ -81,6 +81,30 @@ def focus_rates(question: str, choices: list[Passage]) -> tuple[list[Passage], b
     return [exact, *rest], False
 
 
+def prioritize_parts(choices: list[Passage], parts: list[str]) -> list[Passage]:
+    """Select leading articles across all validated hits before trimming context.
+
+    The same article may span two chunks returned by different subqueries.
+    A deduplication decision must never suppress its heading for the other intent.
+    """
+    leaders = choices[:1]
+    for part in dict.fromkeys(parts):
+        terms = set(re.findall(r"\w+", part.casefold()))
+
+        def score(item: Passage, query: set[str] = terms) -> tuple[int, int]:
+            heading = set(re.findall(r"\w+", item.heading.casefold()))
+            words = set(re.findall(r"\w+", item.text.casefold()))
+            return (
+                len(query & heading),
+                len(query & words) + int("%" in item.text and "tỷ" in query),
+            )
+
+        related = [p for p in choices if p.heading and p not in leaders]
+        if related:
+            leaders.append(max(related, key=score))
+    return list(dict.fromkeys([*leaders, *choices]))
+
+
 def options(evidence: Evidence, lines: list[str]) -> list[Passage]:
     # Bounded expansion from the checksum-pinned original for split articles.
     # Tables always require the entire header and row in this chunk.
@@ -647,24 +671,7 @@ class Runtime:
         choices = list({(p.evidence.mapping, p.locator, p.text): p for p in choices}.values())
         choices.sort(key=lambda p: (bool(p.rates), relevance(p)), reverse=True)
         if focus:
-            # Reserve a leading slot for each sub-query before byte/character truncation.
-            leaders = []
-            for part in dict.fromkeys(focus.values()):
-                related = [p for p in choices if focus.get(p.evidence) == part and p.heading]
-                if related:
-                    part_terms = set(re.findall(r"\w+", part.casefold()))
-
-                    def focused_score(item: Passage, query: set[str] = part_terms) -> int:
-                        heading = set(re.findall(r"\w+", item.heading.casefold()))
-                        words = set(re.findall(r"\w+", item.text.casefold()))
-                        return (
-                            2 * len(query & heading)
-                            + len(query & words)
-                            + int("%" in item.text and "tỷ" in query)
-                        )
-
-                    leaders.append(max(related, key=focused_score))
-            choices = list(dict.fromkeys([choices[0], *leaders, *choices]))
+            choices = prioritize_parts(choices, parts[-2:])
         while choices and sum(len(p.text) for p in choices) > self.settings.max_context_chars:
             choices.pop()
         if not choices:

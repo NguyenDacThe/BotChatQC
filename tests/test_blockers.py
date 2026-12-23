@@ -382,3 +382,22 @@ async def test_runtime_rate_and_empty_selection(old: bool, monkeypatch: pytest.M
     grant.return_value = None
     assert (await runtime.answer(repo, "token", USER, question, uuid4())).status == "refused"
     fetch.assert_not_awaited()
+
+
+def test_multiple_intents_retain_headings_before_truncation() -> None:
+    from minhan.live import Passage, prioritize_parts
+
+    first = Passage(table(), "Bảng", "Kết quả")
+    generic = Passage(table(), "Điều 1", "Gửi hồ sơ đề nghị sau khi về.", heading="Điều 1. Đề nghị")
+    before = Passage(
+        table(),
+        "Điều 2",
+        "Trước hai ngày. Nếu khẩn phải báo.",
+        heading="Điều 2. Đề nghị trước lúc đi",
+    )
+    ratio = Passage(table(), "Điều 3", "Mức 10% khi hợp lệ.", heading="Điều 3. Hỗ trợ")
+    ordered = prioritize_parts(
+        [first, generic, ratio, before], ["hạn gửi đề nghị đi", "tỷ lệ hỗ trợ"]
+    )
+    assert ordered[:3] == [first, before, ratio]
+    assert len(ordered) == 4
