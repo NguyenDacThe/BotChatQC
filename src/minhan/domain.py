@@ -48,6 +48,7 @@ AnswerStatus = Literal["answered", "partial", "not_found"]
 
 
 class ErrorCode(StrEnum):
+    INTERNAL = "internal_error"
     AUTH_REQUIRED = "auth_required"
     INVALID_REQUEST = "invalid_request"
     NOT_FOUND = "not_found"
@@ -111,6 +112,7 @@ class Mapping:
     bucket: str
     source_name: str = field(repr=False)
     active: bool = True
+    provision_key: str | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True)
@@ -134,7 +136,15 @@ class AuthorizedScope:
             or self.principal.persona_id not in PERSONAS
             or self.epoch < 1
             or not self.mappings
-            or len({item.logical_id for item in self.mappings}) != len(self.mappings)
+            or len({(item.logical_id, item.provision_key) for item in self.mappings})
+            != len(self.mappings)
+            or len(
+                {
+                    (item.logical_id, item.version_id, item.bucket, item.provision_key is not None)
+                    for item in self.mappings
+                }
+            )
+            != len({item.logical_id for item in self.mappings})
             or len({item.document_id for item in self.mappings}) != len(self.mappings)
             or any(
                 not (
@@ -143,6 +153,10 @@ class AuthorizedScope:
                     and item.version_id.int != 0
                     and re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", item.dataset_id)
                     and re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", item.document_id)
+                    and (
+                        item.provision_key is None
+                        or re.fullmatch(r"[a-f0-9]{64}", item.provision_key)
+                    )
                     and item.source_name.strip()
                     and item.logical_id.strip()
                 )

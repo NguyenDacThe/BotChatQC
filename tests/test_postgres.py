@@ -343,7 +343,7 @@ async def test_incremental_schema_readiness_and_atomic_rollback(test_database_ds
                         active=True,
                     )
                 )
-            assert (await api.get("/ready")).json() == {"status": "ready", "profile": "offline"}
+            assert (await api.get("/ready")).status_code == 503
             logged_in = await api.post(
                 "/api/v1/auth/login",
                 json={"username": "current_fixture", "password": PASSWORD},
@@ -355,7 +355,13 @@ async def test_incremental_schema_readiness_and_atomic_rollback(test_database_ds
                 "user_id"
             ] == str(current_id)
             chat = await api.post(
-                "/api/v1/chat", headers=authenticated, json={"question": "Câu hỏi giả lập"}
+                "/api/v1/chat",
+                headers=authenticated,
+                json={
+                    "question": "Câu hỏi giả lập",
+                    "persona": "P-01",
+                    "session_id": logged_in.json()["session_id"],
+                },
             )
             assert chat.status_code == 503 and chat.json()["code"] == "unavailable"
             await check_phase1_constraints(engine, current_id, token)
@@ -367,7 +373,8 @@ async def test_incremental_schema_readiness_and_atomic_rollback(test_database_ds
             await migrate(engine, "0001_p1", downgrade=True)
             assert (await api.get("/ready")).status_code == 503
             await migrate(engine, "head")
-            assert (await api.get("/ready")).status_code == 200
+            assert (await api.get("/ready")).status_code == 503
+            assert await revision_matches(engine)
             async with engine.connect() as conn:
                 assert await conn.scalar(text("SELECT user_id FROM archive_v1.users")) == legacy_id
                 assert await conn.scalar(select(users.c.user_id)) is None
@@ -501,6 +508,8 @@ async def check_phase1_constraints(engine: AsyncEngine, user_id: UUID, token: st
 
 
 async def test_minhan_staging_and_version_matrix(test_database_dsn: str) -> None:
+    from minhan.config import DEFAULT_DATASET
+
     root = Settings().dataset_root
     if not root.exists():
         pytest.skip("BLOCKED: local dataset v2 not supplied")
@@ -511,6 +520,20 @@ async def test_minhan_staging_and_version_matrix(test_database_dsn: str) -> None
             assert not await conn.run_sync(lambda c: inspect(c).get_table_names())
         await migrate(engine, "head")
         try:
+            if corpus.registry_pin != corpus.input_sha256:
+                # A source revision must never bootstrap a fresh registry.
+                with pytest.raises(ValueError, match="original_registry_required"):
+                    await seed(engine, corpus, AS_OF)
+                original = validate(root.with_name(DEFAULT_DATASET.name))
+                assert original.input_sha256 == corpus.registry_pin
+                assert {
+                    (d.record_id, d.registry_sha256, d.registry_source, d.bucket, d.allowed)
+                    for d in corpus.documents
+                } == {
+                    (d.record_id, d.sha256, d.source, d.bucket, d.allowed)
+                    for d in original.documents
+                }
+                corpus = original
             await seed(engine, corpus, AS_OF)
             await seed(engine, corpus, AS_OF)
             async with engine.begin() as conn:

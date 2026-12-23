@@ -19,6 +19,7 @@ from sqlalchemy import (
     UniqueConstraint,
     Uuid,
     and_,
+    case,
     false,
     func,
     insert,
@@ -48,9 +49,10 @@ from minhan.domain import (
     ScopeEntry,
     build_scope,
 )
+from minhan.manifest import GAZETTE, ORIGINAL, WORD
 from minhan.security import Account
 
-SCHEMA_REVISION = "0003_minhan"
+SCHEMA_REVISION = "0006_provisions"
 metadata = MetaData(
     naming_convention={
         "ix": "ix_%(table_name)s_%(column_0_name)s",
@@ -205,6 +207,12 @@ policy = Table(
     CheckConstraint("singleton = 1", name="singleton"),
     CheckConstraint("epoch > 0", name="epoch"),
 )
+# The gazette revises sources only. The original version identities and
+# RAGFlow parent mappings are immutable, including their creation fingerprint.
+registry_pin = case(
+    (policy.c.corpus_version.in_((GAZETTE, WORD)), ORIGINAL), else_=policy.c.corpus_version
+)
+
 ingestion_jobs = Table(
     "ingestion_jobs",
     metadata,
@@ -219,7 +227,31 @@ ingestion_jobs = Table(
     CheckConstraint(
         "error_code IS NULL OR error_code ~ '^[a-z][a-z0-9_]{0,47}$'", name="error_code"
     ),
-    _enum("stage", ("planned", "uploaded", "parsing", "quarantined", "verified", "failed")),
+    _enum(
+        "stage",
+        (
+            "planned",
+            "uploaded",
+            "parsing",
+            "quarantined",
+            "verified",
+            "failed",
+            "indexed_locked",
+            "indexed_review",
+        ),
+    ),
+)
+
+# A derivative never replaces the original catalog version or its mapping.
+provisions = Table(
+    "provision_mapping",
+    metadata,
+    Column("job_key", String(128), ForeignKey("ingestion_jobs.idempotency_key"), primary_key=True),
+    Column("dataset_id", String(128), nullable=False),
+    Column("document_id", String(128), nullable=False, unique=True),
+    Column("source_name", Text, nullable=False),
+    Column("chunk_pin", String(64)),
+    Column("release_pin", String(64)),
 )
 
 request_trace = Table(
@@ -468,7 +500,7 @@ class PostgresRepository:
                 policy.c.as_of == self.as_of,
                 versions.c.effective_status == "CURRENT",
                 versions.c.effective_from.is_not(None),
-                versions.c.config_fingerprint == policy.c.corpus_version,
+                versions.c.config_fingerprint == registry_pin,
                 documents.c.kind == "SYNTHETIC_INTERNAL",
                 acl.c.epoch == policy.c.epoch,
                 acl.c.allowed.is_(True),

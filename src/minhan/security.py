@@ -21,6 +21,7 @@ class Account:
 
 @dataclass(frozen=True)
 class IssuedSession:
+    persona: str
     token: str = field(repr=False)
     expires_at: datetime
 
@@ -58,7 +59,10 @@ class AuthService:
         self, username: str, password: str, *, repository: Repository | None = None
     ) -> IssuedSession:
         repo = repository if repository is not None else self.repo
-        account = await repo.account(username)
+        try:
+            account = await repo.account(username)
+        except RuntimeError:
+            raise ServiceError(ErrorCode.UNAVAILABLE) from None
         password_hash = account.password_hash if account else self.dummy_hash
         valid = await asyncio.to_thread(_verify, password, password_hash)
         if (
@@ -72,4 +76,4 @@ class AuthService:
         expires_at = datetime.now(UTC) + timedelta(seconds=self.ttl)
         if not await repo.issue(account.principal, hash_token(token), expires_at):
             raise ServiceError(ErrorCode.AUTH_REQUIRED)
-        return IssuedSession(token, expires_at)
+        return IssuedSession(account.principal.persona_id, token, expires_at)

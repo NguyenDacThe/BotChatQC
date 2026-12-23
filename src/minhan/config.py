@@ -101,6 +101,10 @@ class Settings(BaseSettings):
     judge_base_url: str | None = Field(default=None, repr=False)
     judge_api_key: SecretStr | None = Field(default=None, repr=False, exclude=True)
     judge_model: str | None = Field(default=None, pattern=MODEL_ID)
+    approved_kb_sha256: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
+    approved_pilot_sha256: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
+    call_reserve_usd: Decimal = Field(default=Decimal("0"), ge=0, allow_inf_nan=False)
+    budget_run_id: str | None = Field(default=None, pattern=r"^[a-zA-Z0-9_-]{1,40}$")
     live_enabled: bool = False
     request_timeout_seconds: float = Field(default=30, gt=0, le=60)
     dependency_timeout_seconds: float = Field(default=5, gt=0, le=15)

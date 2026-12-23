@@ -47,9 +47,9 @@ def plan_seed(corpus: ValidatedCorpus) -> tuple[Catalog, Records, Decisions]:
     # Excel end dates include the final calendar day. SQL uses [from,to).
     records = {
         (d.doc_id, d.version): (
-            d.sha256,
-            d.source.as_posix(),
-            corpus.input_sha256,
+            d.registry_sha256,
+            d.registry_source.as_posix(),
+            corpus.registry_pin,
             d.effective_from,
             d.effective_to + timedelta(days=1) if d.effective_to else None,
             d.status,
@@ -80,6 +80,8 @@ async def seed(
         await conn.execute(text("LOCK TABLE policy_state IN EXCLUSIVE MODE"))
         state = (await conn.execute(select(policy))).mappings().one_or_none()
         if state is None:
+            if corpus.registry_pin != corpus.input_sha256:
+                raise ValueError("original_registry_required")
             await conn.execute(
                 insert(personas),
                 [
