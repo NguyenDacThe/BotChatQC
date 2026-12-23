@@ -343,7 +343,7 @@ async def test_incremental_schema_readiness_and_atomic_rollback(test_database_ds
                         active=True,
                     )
                 )
-            assert (await api.get("/ready")).json() == {"status": "ready", "profile": "offline"}
+            assert (await api.get("/ready")).status_code == 503
             logged_in = await api.post(
                 "/api/v1/auth/login",
                 json={"username": "current_fixture", "password": PASSWORD},
@@ -355,7 +355,13 @@ async def test_incremental_schema_readiness_and_atomic_rollback(test_database_ds
                 "user_id"
             ] == str(current_id)
             chat = await api.post(
-                "/api/v1/chat", headers=authenticated, json={"question": "Câu hỏi giả lập"}
+                "/api/v1/chat",
+                headers=authenticated,
+                json={
+                    "question": "Câu hỏi giả lập",
+                    "persona": "P-01",
+                    "session_id": logged_in.json()["session_id"],
+                },
             )
             assert chat.status_code == 503 and chat.json()["code"] == "unavailable"
             await check_phase1_constraints(engine, current_id, token)
@@ -367,7 +373,8 @@ async def test_incremental_schema_readiness_and_atomic_rollback(test_database_ds
             await migrate(engine, "0001_p1", downgrade=True)
             assert (await api.get("/ready")).status_code == 503
             await migrate(engine, "head")
-            assert (await api.get("/ready")).status_code == 200
+            assert (await api.get("/ready")).status_code == 503
+            assert await revision_matches(engine)
             async with engine.connect() as conn:
                 assert await conn.scalar(text("SELECT user_id FROM archive_v1.users")) == legacy_id
                 assert await conn.scalar(select(users.c.user_id)) is None

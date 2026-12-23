@@ -7,20 +7,24 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from time import monotonic
 from typing import Annotated, Literal
-from uuid import UUID, uuid4
+from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
+import httpx
 from fastapi import Depends, FastAPI, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, ConfigDict, Field, field_validator
+from sqlalchemy import insert
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import async_sessionmaker
 from starlette.exceptions import HTTPException
 
-from minhan.chat import ChatReply, FixturePipeline
+from minhan.chat import BOT_VERSION, ChatReply, FixturePipeline
 from minhan.config import Settings
-from minhan.db import PostgresRepository, engine_for
+from minhan.db import PostgresRepository, engine_for, request_trace
 from minhan.domain import NEUTRAL_REFUSAL, PERSONAS, ErrorCode, Persona, Principal, ServiceError
+from minhan.live import USAGE, Runtime
 from minhan.readiness import probe_database, probe_ragflow
 from minhan.security import AuthService, Repository, hash_token
 
@@ -32,7 +36,27 @@ class StrictRequest(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid", hide_input_in_errors=True)
 
 
+class Versions(BaseModel):
+    model_config = ConfigDict(json_schema_serialization_defaults_required=True)
+    contract_version: Literal["0.1"] = "0.1"
+    bot_version: str = BOT_VERSION
+    kb_version: str | None
+    acl_version: str | None
+
+
+def session_id(token_hash: str) -> str:
+    return str(uuid5(NAMESPACE_URL, "minhan:session:" + token_hash))
+
+
 class ChatRequest(StrictRequest):
+    persona: str = Field(
+        pattern=r"^P-0[1-8]$",
+        description="Bắt buộc. Đối chiếu với persona của phiên.",
+    )
+    session_id: str = Field(
+        pattern=r"^[0-9a-f-]{36}$",
+        description="Bắt buộc. Lấy từ phản hồi login.",
+    )
     question: str = Field(min_length=1, max_length=4000, repr=False)
 
     @field_validator("question")
@@ -50,6 +74,14 @@ class ChatRequest(StrictRequest):
 class LoginRequest(StrictRequest):
     username: str = Field(pattern=r"^[a-zA-Z0-9_-]{1,64}$")
     password: str = Field(min_length=1, max_length=256, repr=False)
+
+
+class LoginResult(BaseModel):
+    persona: Persona
+    access_token: str = Field(repr=False)
+    token_type: Literal["bearer"]
+    session_id: str
+    expires_at: str
 
 
 class IdentityResponse(BaseModel):
@@ -72,6 +104,7 @@ class Access:
 
 
 _ERROR_DETAILS = {
+    ErrorCode.INTERNAL: (500, "Lỗi nội bộ."),
     ErrorCode.AUTH_REQUIRED: (401, "Phiên đăng nhập không hợp lệ."),
     ErrorCode.INVALID_REQUEST: (422, "Dữ liệu yêu cầu không hợp lệ."),
     ErrorCode.NOT_FOUND: (404, NEUTRAL_REFUSAL),
@@ -115,6 +148,7 @@ def create_app(
         else (PostgresRepository(sessions, config.policy_as_of) if sessions is not None else None)
     )
     auth = AuthService(repo, config.session_ttl_seconds) if repo is not None else None
+    runtime = Runtime.load(config)
     slots = asyncio.Semaphore(config.max_concurrency)
 
     @asynccontextmanager
@@ -126,8 +160,9 @@ def create_app(
                 await engine.dispose()
 
     app = FastAPI(
-        title="Minh An Policy RAG",
-        version="0.1.0",
+        title="Minh An Policy RAG — REST v0.1",
+        description="SRS 0.1 • Contract 0.1. Persona và session_id phải khớp phiên Bearer.",
+        version=BOT_VERSION,
         lifespan=lifespan,
         docs_url=None,
         redoc_url=None,
@@ -150,11 +185,13 @@ def create_app(
                 async with asyncio.timeout(config.request_timeout_seconds):
                     async with slots:
                         response = await call_next(request)
-        except TimeoutError:
+        except (TimeoutError, httpx.TimeoutException):
             response = _error(request, ErrorCode.TIMEOUT)
+        except (SQLAlchemyError, httpx.HTTPError, OSError):
+            response = _error(request, ErrorCode.UNAVAILABLE)
         except Exception:
             # Exceptions can embed SQL parameters, paths, or remote bodies.
-            response = _error(request, ErrorCode.UNAVAILABLE)
+            response = _error(request, ErrorCode.INTERNAL)
         response.headers["X-Request-ID"] = str(request.state.request_id)
         response.headers["Cache-Control"] = "no-store"
         logger.info(
@@ -213,8 +250,6 @@ def create_app(
 
     @app.get("/ready")
     async def ready(request: Request) -> JSONResponse:
-        if pipeline is not None:
-            return JSONResponse({"status": "fixture_only"})
         if config.live_enabled:
             db_status = ragflow_status = "FAIL_READINESS_DEADLINE"
             try:
@@ -224,19 +259,24 @@ def create_app(
                     )
             except TimeoutError:
                 pass
-            # The live generation adapter is not wired into this application.
+            if (
+                runtime
+                and db_status == ragflow_status == "PASS"
+                and isinstance(repo, PostgresRepository)
+                and await runtime.verified(repo)
+                and await runtime.dependencies_ready()
+            ):
+                return JSONResponse({"status": "ready", "profile": "live"})
             logger.debug(
-                "request_id=%s db=%s ragflow=%s generation=NOT_CONFIGURED",
+                "request_id=%s db=%s ragflow=%s generation=UNAVAILABLE",
                 request.state.request_id,
                 db_status,
                 ragflow_status,
             )
             return _error(request, ErrorCode.UNAVAILABLE)
-        if await probe_database(config, engine) == "PASS":
-            return JSONResponse({"status": "ready", "profile": "offline"})
         return _error(request, ErrorCode.UNAVAILABLE)
 
-    @app.post("/api/v1/auth/login")
+    @app.post("/api/v1/auth/login", response_model=LoginResult)
     async def login(
         body: LoginRequest, request_repo: Annotated[Repository | None, Depends(request_repository)]
     ) -> dict[str, str]:
@@ -245,6 +285,8 @@ def create_app(
         session = await auth.login(body.username, body.password, repository=request_repo)
         return {
             "access_token": session.token,
+            "persona": session.persona,
+            "session_id": session_id(hash_token(session.token)),
             "token_type": "bearer",
             "expires_at": session.expires_at.isoformat(),
         }
@@ -260,6 +302,12 @@ def create_app(
 
     @app.get("/api/v1/documents")
     async def documents(access: Annotated[Access, Depends(require_access)]) -> list[dict[str, str]]:
+        if config.live_enabled and (
+            not runtime
+            or not isinstance(access.repo, PostgresRepository)
+            or not await runtime.verified(access.repo)
+        ):
+            raise ServiceError(ErrorCode.UNAVAILABLE)
         scope = await access.repo.scope(access.token_hash, access.principal)
         if await access.repo.principal(access.token_hash) != access.principal:
             raise ServiceError(ErrorCode.AUTH_REQUIRED)
@@ -278,10 +326,26 @@ def create_app(
     async def document_source(
         doc_id: str, access: Annotated[Access, Depends(require_access)]
     ) -> None:
+        if config.live_enabled and (
+            not runtime
+            or not isinstance(access.repo, PostgresRepository)
+            or not await runtime.verified(access.repo)
+        ):
+            raise ServiceError(ErrorCode.UNAVAILABLE)
         scope = await access.repo.scope(access.token_hash, access.principal)
         if scope is None or not any(item.logical_id == doc_id for item in scope.mappings):
             raise ServiceError(ErrorCode.NOT_FOUND)
         raise ServiceError(ErrorCode.UNAVAILABLE)
+
+    @app.get("/api/v1/versions")
+    async def versions(access: Annotated[Access, Depends(require_access)]) -> Versions:
+        if (
+            runtime
+            and isinstance(access.repo, PostgresRepository)
+            and await runtime.verified(access.repo)
+        ):
+            return Versions(kb_version=runtime.release.fingerprint, acl_version=runtime.release.acl)
+        return Versions(kb_version=None, acl_version=None)
 
     @app.post("/api/v1/chat")
     async def chat(
@@ -289,8 +353,41 @@ def create_app(
         body: ChatRequest,
         access: Annotated[Access, Depends(require_access)],
     ) -> ChatReply:
+        if body.persona != access.principal.persona_id or body.session_id != session_id(
+            access.token_hash
+        ):
+            raise ServiceError(ErrorCode.AUTH_REQUIRED)
         if pipeline is None:
-            raise ServiceError(ErrorCode.UNAVAILABLE)
+            start = monotonic()
+            USAGE.set(None)
+            outcome = "unavailable"
+            try:
+                if not runtime or not isinstance(access.repo, PostgresRepository):
+                    raise ServiceError(ErrorCode.UNAVAILABLE)
+                result = await runtime.answer(
+                    access.repo,
+                    access.token_hash,
+                    access.principal,
+                    body.question,
+                    request.state.request_id,
+                )
+                outcome = "ok" if result.status == "answered" else "declined"
+                return result
+            finally:
+                usage = USAGE.get()
+                if isinstance(access.repo, PostgresRepository):
+                    async with access.repo.transaction() as conn:
+                        await conn.execute(
+                            insert(request_trace).values(
+                                request_id=request.state.request_id,
+                                user_id=access.principal.user_id,
+                                profile_id=config.profile_id,
+                                outcome=outcome,
+                                input_tokens=usage[0] if usage else None,
+                                output_tokens=usage[1] if usage else None,
+                                total_ms=int((monotonic() - start) * 1000),
+                            )
+                        )
         async with asyncio.timeout(pipeline.budget.timeout_seconds):
             return await pipeline.answer(
                 access.repo,

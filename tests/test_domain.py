@@ -35,14 +35,16 @@ def test_settings_default_redaction_and_live_gates(tmp_path: Path) -> None:
 @pytest.mark.parametrize("extra", ["role", "document_ids", "dataset_ids", "as_of"])
 def test_chat_rejects_authority_fields(extra: str) -> None:
     with pytest.raises(ValidationError):
-        ChatRequest.model_validate({"question": "Giao nhận?", extra: "test"})
+        ChatRequest.model_validate(
+            {"question": "Giao nhận?", "persona": "P-01", "session_id": "0" * 36, extra: "test"}
+        )
 
 
 def test_question_preserves_diacritics_dates_units_negation() -> None:
     value = "Điều 2 không áp dụng 5 ngày vào 19/12/2026?"
-    assert ChatRequest(question=value).question == value
+    assert ChatRequest(persona="P-01", session_id="0" * 36, question=value).question == value
     with pytest.raises(ValidationError):
-        ChatRequest(question="   ")
+        ChatRequest(persona="P-01", session_id="0" * 36, question="   ")
 
 
 @pytest.mark.parametrize(

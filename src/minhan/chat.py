@@ -1,11 +1,12 @@
 from dataclasses import dataclass
+from importlib.metadata import version
+from typing import Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, computed_field
 
 from minhan.domain import (
     NEUTRAL_REFUSAL,
-    AnswerStatus,
     AuthorizedScope,
     ErrorCode,
     Principal,
@@ -20,14 +21,39 @@ class Citation(BaseModel):
     citation_id: UUID
     doc_id: str
     version_id: UUID
+    locator: str | None = None
+    version: str | None = None
+
+
+class RankedChunk(BaseModel):
+    rank: int
+    doc_id: str
+    version: str
+    chunk_ref: UUID
+    locator: str | None = None
+
+
+BOT_VERSION = version("minhan-policy-rag")
+ResponseType = Literal["answered", "refused", "clarification", "out_of_scope"]
 
 
 class ChatReply(BaseModel):
+    model_config = ConfigDict(json_schema_serialization_defaults_required=True)
     request_id: UUID
-    status: AnswerStatus
+    status: ResponseType
     answer: str
     citations: list[Citation]
     profile_id: str
+    bot_version: str = BOT_VERSION
+    ranked_chunks: list[RankedChunk] = Field(default_factory=list)
+
+    @computed_field
+    def trace_id(self) -> UUID:
+        return self.request_id
+
+    @computed_field
+    def response_type(self) -> ResponseType:
+        return self.status
 
 
 @dataclass(frozen=True)
@@ -51,7 +77,7 @@ class FixturePipeline:
             await self._check(repo, token_hash, principal, None)
             return ChatReply(
                 request_id=request_id,
-                status="not_found",
+                status="refused",
                 answer=NEUTRAL_REFUSAL,
                 citations=[],
                 profile_id=profile_id,
@@ -68,7 +94,7 @@ class FixturePipeline:
         ):
             return ChatReply(
                 request_id=request_id,
-                status="not_found",
+                status="refused",
                 answer=NEUTRAL_REFUSAL,
                 citations=[],
                 profile_id=profile_id,
@@ -97,7 +123,7 @@ class FixturePipeline:
         if not candidate.claims:
             return ChatReply(
                 request_id=request_id,
-                status="not_found",
+                status="refused",
                 answer=NEUTRAL_REFUSAL,
                 citations=[],
                 profile_id=profile_id,
@@ -107,7 +133,7 @@ class FixturePipeline:
 
         return ChatReply(
             request_id=request_id,
-            status=candidate.status,
+            status="answered",
             profile_id=profile_id,
             answer=" ".join(claim.text for claim in candidate.claims),
             citations=[
@@ -133,7 +159,7 @@ class FixturePipeline:
         await self._check(repo, token_hash, principal, scope)
         return ChatReply(
             request_id=request_id,
-            status="not_found",
+            status="refused",
             answer=NEUTRAL_REFUSAL,
             citations=[],
             profile_id=profile_id,

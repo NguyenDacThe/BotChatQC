@@ -42,8 +42,12 @@ def password_for(target: Target) -> str:
     return match[1]
 
 
+def local_dsn(target: Target) -> str:
+    return f"postgresql+asyncpg://vibecoding:{password_for(target)}@127.0.0.1:{target.port}/{target.database}"
+
+
 def run(action: str, target: Target) -> int:
-    password = password_for(target)
+    dsn = local_dsn(target)
     env = os.environ.copy()
     if action in {"start", "stop", "status", "config"}:
         executable = shutil.which("docker")
@@ -72,8 +76,8 @@ def run(action: str, target: Target) -> int:
         }[action]
         return subprocess.run([*args, *operation], env=env, check=False, timeout=100).returncode  # noqa: S603
 
-    dsn = f"postgresql+asyncpg://vibecoding:{password}@127.0.0.1:{target.port}/{target.database}"
-    env["LIVE_ENABLED"] = "false"
+    if action != "serve":
+        env["LIVE_ENABLED"] = "false"
     if action == "test":
         env["TEST_DATABASE_URL"] = dsn
         env["VC_REQUIRE_TEST_DB"] = "1"
