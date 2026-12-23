@@ -62,6 +62,18 @@ class Passage:
     heading: str = ""
 
 
+def paired_sources(parts: list[str]) -> dict[bool, str]:
+    """Map an explicit law / internal pair by whether it needs a provision."""
+    if len(parts) != 2:
+        return {}
+    for legal, internal in (parts, parts[::-1]):
+        if re.search(r"\b(?:(?<!kỷ )luật|nghị định|thông tư)\b", legal, re.I) and re.search(
+            r"\b(?:Minh An|nội bộ|công ty)\b", internal, re.I
+        ):
+            return {True: legal, False: internal}
+    return {}
+
+
 def focus_rates(question: str, choices: list[Passage]) -> tuple[list[Passage], bool]:
     """Resolve conflicts before context pruning. A model cannot override a rate."""
     matches = {
@@ -602,6 +614,7 @@ class Runtime:
         extra: list[Evidence] = []
         parts = re.split(r",\s+|\s+và\s+", question_clean)
         multi = len(parts) >= 4 and not old
+        pair = paired_sources(parts) if not old else {}
         focus: dict[Evidence, str] = {}
         if evidence:
             first = evidence[0]
@@ -612,8 +625,14 @@ class Runtime:
                 and documents[first.mapping.logical_id].kind == "SYNTHETIC_INTERNAL"
             ):
                 extra.extend(await gateway.neighbors(scope, first, tables=True))
-            if multi:
-                for part in parts[-2:]:
+            # Keep the original top five for QC. Search only a missing source
+            # type, using the same authorized scope and the usual reservation.
+            queries = parts[-2:] if multi else []
+            if pair:
+                present = {bool(hit.mapping.provision_key) for hit in evidence}
+                queries = [q for legal, q in pair.items() if legal not in present]
+            if queries:
+                for part in queries:
                     if len(part) < 10:
                         continue
                     if scope != await self.scope(repo, token, user, old):
@@ -709,6 +728,8 @@ class Runtime:
         if scope != await self.scope(repo, token, user, old):
             raise ServiceError(ErrorCode.STALE_SCOPE)
         mark("render")
+        if pair and {bool(choices[i].evidence.mapping.provision_key) for i in indices} != set(pair):
+            return refusal
         if not indices or (
             choices[0].rates and not direct and (0 not in indices or len(indices) < 3)
         ):
@@ -724,7 +745,8 @@ class Runtime:
                 if d.effective_to
                 else ""
             )
-            texts.append(f"{option.text} [{d.doc_id}, {option.locator}, v{d.version}]{expired}")
+            version = "" if m.provision_key else f", v{d.version}"
+            texts.append(f"{option.text} [{d.doc_id}, {option.locator}{version}]{expired}")
             citations.append(
                 Citation(
                     citation_id=uuid5(trace, str(idx)),

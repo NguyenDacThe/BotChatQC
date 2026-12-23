@@ -48,7 +48,7 @@ def plan_seed(corpus: ValidatedCorpus) -> tuple[Catalog, Records, Decisions]:
     records = {
         (d.doc_id, d.version): (
             d.registry_sha256,
-            d.source.as_posix(),
+            d.registry_source.as_posix(),
             corpus.registry_pin,
             d.effective_from,
             d.effective_to + timedelta(days=1) if d.effective_to else None,

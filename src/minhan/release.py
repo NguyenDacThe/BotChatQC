@@ -25,10 +25,15 @@ class Provision(BaseModel):
     record: str
     original: Hash
     derivative: Hash
+    # The original DOCX used by an existing embedding may differ in styling.
+    # Bind reuse to the new review and recheck all page text before publication.
+    embedding_origin: Hash | None = None
     ocr_sha256: Hash | None = None
     page: int = Field(gt=0, strict=True)
     last_page: int | None = Field(default=None, gt=0, strict=True)
-    article: str = Field(pattern=r"^Điều [1-9][0-9]*[a-z]?(, khoản [1-9][0-9]*(, điểm [a-zđ])?)?$")
+    article: str = Field(
+        pattern=r"^Điều [1-9][0-9]*[a-z]?(, khoản (1 và 2|[1-9][0-9]*(, điểm [a-zđ])?))?$"
+    )
     excerpt: str = Field(min_length=16, max_length=12000)
     effective: date
     until: date | None
@@ -40,23 +45,22 @@ class Provision(BaseModel):
 
     @property
     def review_scope(self) -> str:
-        return digest(self.model_dump(mode="json", exclude={"approval"}))
+        excluded = {"approval"}
+        if self.embedding_origin is None:
+            excluded.add("embedding_origin")
+        return digest(self.model_dump(mode="json", exclude=excluded))
 
     @property
     def key(self) -> str:
-        return digest(
-            [
-                PROFILE,
-                self.model_dump(
-                    mode="json", exclude={"last_page"} if self.last_page is None else set()
-                ),
-            ]
-        )
+        excluded = {k for k in ("last_page", "embedding_origin") if getattr(self, k) is None}
+        return digest([PROFILE, self.model_dump(mode="json", exclude=excluded)])
 
     @property
     def content_key(self) -> str:
         # Approval or date changes invalidate the release, not unchanged embeddings.
-        return digest([PROFILE, self.record, self.original, self.derivative])
+        return digest(
+            [PROFILE, self.record, self.embedding_origin or self.original, self.derivative]
+        )
 
     @property
     def name(self) -> str:
@@ -67,13 +71,21 @@ class Provision(BaseModel):
         end = f"–{self.last_page}" if self.last_page else ""
         return f"{self.article}, trang PDF {self.page}{end}"
 
+    def paragraphs(self) -> tuple[str, ...]:
+        if self.article.endswith(", khoản 1 và 2"):
+            article = self.article.split(",")[0]
+            return (article + ", khoản 1", article + ", khoản 2")
+        return (self.article,)
+
     def conflicts(self, other: "Provision") -> bool:
         if self.record != other.record:
             return False
         return (
-            self.article == other.article
-            or self.article.startswith(other.article + ",")
-            or other.article.startswith(self.article + ",")
+            any(
+                a == b or a.startswith(b + ",") or b.startswith(a + ",")
+                for a in self.paragraphs()
+                for b in other.paragraphs()
+            )
             or clean(self.excerpt) in clean(other.excerpt)
             or clean(other.excerpt) in clean(self.excerpt)
         )
@@ -85,6 +97,10 @@ class Provision(BaseModel):
             and d.bucket != "G-LOCK"
             and self.record == d.record_id
             and self.original == d.sha256
+            and (
+                not self.embedding_origin
+                or (self.embedding_origin != self.original and d.source.suffix == ".docx")
+            )
             and (self.last_page is None or self.page < self.last_page <= self.page + 15)
             and self.effective <= day == self.as_of
             and (self.until is None or day < self.until)

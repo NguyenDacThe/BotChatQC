@@ -508,6 +508,8 @@ async def check_phase1_constraints(engine: AsyncEngine, user_id: UUID, token: st
 
 
 async def test_minhan_staging_and_version_matrix(test_database_dsn: str) -> None:
+    from minhan.config import DEFAULT_DATASET
+
     root = Settings().dataset_root
     if not root.exists():
         pytest.skip("BLOCKED: local dataset v2 not supplied")
@@ -518,6 +520,20 @@ async def test_minhan_staging_and_version_matrix(test_database_dsn: str) -> None
             assert not await conn.run_sync(lambda c: inspect(c).get_table_names())
         await migrate(engine, "head")
         try:
+            if corpus.registry_pin != corpus.input_sha256:
+                # A source revision must never bootstrap a fresh registry.
+                with pytest.raises(ValueError, match="original_registry_required"):
+                    await seed(engine, corpus, AS_OF)
+                original = validate(root.with_name(DEFAULT_DATASET.name))
+                assert original.input_sha256 == corpus.registry_pin
+                assert {
+                    (d.record_id, d.registry_sha256, d.registry_source, d.bucket, d.allowed)
+                    for d in corpus.documents
+                } == {
+                    (d.record_id, d.sha256, d.source, d.bucket, d.allowed)
+                    for d in original.documents
+                }
+                corpus = original
             await seed(engine, corpus, AS_OF)
             await seed(engine, corpus, AS_OF)
             async with engine.begin() as conn:

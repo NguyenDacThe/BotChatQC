@@ -57,12 +57,24 @@ GAZETTE_PINS = {
 }
 
 
+WORD_PINS = {
+    **PINS,
+    "Danh_muc_tai_lieu.csv": "027b378e4f3a15bdce3523b8b01e264424fbb627b5c7d29d259871922b3be5fa",
+    "Danh_muc_tai_lieu.xlsx": "099fb69628c8dbd9c1fb4bbc8a2179e076bcb272cc9f5ae7ba6427fb73d54fbf",
+    "acl_policy_draft.json": "fbeb7c332f81e117d259a1d758b0c24f3809185b8f5ac2b5a0d2a4d41173ca80",
+    "legal_sources.csv": "d4ff235a1c2973f52dc79dea3865c47ad951126cf94cff8ddc8eec5f4b4385d4",
+    "original_catalog.csv": "8ace13d61500f12ca0c70ac5280db8728e9e9e02a02e372011ff1fad2ead728e",
+    "law_pages.json": "bac84a8aa3d723ce0eb516c529bbb6aec9e2a7aac50a313d7f8eeaf7010cc0b1",
+}
+
+
 def manifest_hash(pins: dict[str, str]) -> str:
     return hashlib.sha256("".join(pins.values()).encode()).hexdigest()
 
 
 ORIGINAL = manifest_hash(PINS)
 GAZETTE = manifest_hash(GAZETTE_PINS)
+WORD = manifest_hash(WORD_PINS)
 
 
 class ManifestError(ValueError):
@@ -87,6 +99,10 @@ class ValidatedDocument:
     archived_sha256: str | None = None
 
     @property
+    def registry_source(self) -> PurePosixPath:
+        return self.source.with_suffix(".pdf") if self.archived_sha256 else self.source
+
+    @property
     def registry_sha256(self) -> str:
         return self.archived_sha256 or self.sha256
 
@@ -102,7 +118,7 @@ class ValidatedCorpus:
 
     @property
     def registry_pin(self) -> str:
-        return ORIGINAL if self.input_sha256 == GAZETTE else self.input_sha256
+        return ORIGINAL if self.input_sha256 in (GAZETTE, WORD) else self.input_sha256
 
     @property
     def allow(self) -> int:
@@ -245,7 +261,7 @@ def _record(row: Row, matrix: Row, law: Row | None, root: Path) -> ValidatedDocu
             not law
             or any(row[k] != v for k, v in law.items())
             or group != "G-ALL"
-            or path.suffix != ".pdf"
+            or path.suffix not in (".pdf", ".docx")
             or version != "original"
             or status != "LEGAL_REVIEW_REQUIRED"
             or not all(http_url(row[k], reference=True) for k in ("source_url", "pdf_url"))
@@ -295,9 +311,13 @@ def _validate(root: Path) -> ValidatedCorpus:
     book = "Danh_muc_tai_lieu.xlsx"
     workbook = checksum(safe_path(root, PurePosixPath(MANAGEMENT, book)))
     pins = GAZETTE_PINS if workbook == GAZETTE_PINS[book] else PINS
+    if workbook == WORD_PINS[book]:
+        pins = WORD_PINS
     if workbook != pins[book]:
         raise ManifestError("workbook_integrity")
     inputs = {name: safe_path(root, PurePosixPath(MANAGEMENT, name)) for name in pins}
+    if any(checksum(inputs[k]) != v for k, v in pins.items()):
+        raise ManifestError("release_integrity")
     rows = _indexed_csv(inputs[MANIFEST], "record_id", {"record_id", "doc_id"})
     matrix = _indexed_csv(
         inputs["document_persona_matrix.csv"],
@@ -349,7 +369,7 @@ def _validate(root: Path) -> ValidatedCorpus:
     if any(draft["documents"][k] != {f: r[f] for f in fields} for k, r in rows.items()):
         raise ManifestError("draft_conflict")
     records = {k: _record(r, matrix[k], laws.get(k), root) for k, r in rows.items()}
-    if pins is GAZETTE_PINS:
+    if pins is not PINS:
         original = _indexed_csv(inputs["original_catalog.csv"], "record_id", {"sha256"})
         for k, d in records.items():
             prior_sha = original[k]["sha256"]
@@ -357,6 +377,17 @@ def _validate(root: Path) -> ValidatedCorpus:
                 if d.kind != "PUBLIC_LAW":
                     raise ManifestError("unexpected_source_revision")
                 records[k] = replace(d, archived_sha256=prior_sha)
+        if pins is WORD_PINS:
+            from minhan.law_word import check_pages
+
+            provenance = json.loads(inputs["law_pages.json"].read_bytes())
+            if set(provenance) != {records[k].doc_id for k in laws}:
+                raise ManifestError("law_index")
+            for key in laws:
+                doc = records[key]
+                if doc.registry_source.as_posix() != original[key]["relative_path"]:
+                    raise ManifestError("law_path")
+                check_pages(root, doc, provenance[doc.doc_id])
     docs = tuple(records.values())
     for logical_id in ("TL-002", "TL-003"):
         old, new = records[logical_id + "@1.0"], records[logical_id + "@2.0"]
@@ -382,12 +413,10 @@ def _validate(root: Path) -> ValidatedCorpus:
         or len({d.sha256 for d in docs}) != 48
         or len({str(d.source).casefold() for d in docs}) != 48
         or {d.source for d in docs} != _actual_files(root, PurePosixPath(CORPUS))
-        or Counter(d.source.suffix for d in docs) != {".docx": 20, ".pdf": 28}
+        or Counter(d.registry_source.suffix for d in docs) != {".docx": 20, ".pdf": 28}
         or Counter(d.bucket for d in docs) != BUCKET_COUNTS
     ):
         raise ManifestError("corpus_distribution")
-    if any(checksum(inputs[k]) != v for k, v in pins.items()):
-        raise ManifestError("release_integrity")
     check_excel(inputs["Danh_muc_tai_lieu.xlsx"], (rows, matrix, people, multi))
     return ValidatedCorpus(docs, manifest_hash(pins))
 

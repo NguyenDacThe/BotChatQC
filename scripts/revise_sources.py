@@ -36,7 +36,8 @@ def candidate(
         if (
             a.kind != "PUBLIC_LAW"
             or a.sha256 == b.sha256
-            or replace(a, sha256=b.sha256, archived_sha256=b.archived_sha256) != b
+            or a.registry_source != b.registry_source
+            or replace(a, sha256=b.sha256, archived_sha256=b.archived_sha256, source=b.source) != b
             or inventory_name(a) != inventory_name(b)
             or not (
                 (a.archived_sha256 is None and b.archived_sha256 == a.sha256)
@@ -84,7 +85,7 @@ async def transition(
             if (r.sha256, r.config_fingerprint, r.source_relative_path) != (
                 a.registry_sha256,
                 before.registry_pin,
-                a.source.as_posix(),
+                a.registry_source.as_posix(),
             ):
                 raise ValueError("stale_source")
             if a != b or b.archived_sha256:
@@ -121,7 +122,9 @@ async def transition(
                                 started_at=datetime.now(UTC),
                             )
                         )
-                    elif job != "quarantined":
+                    elif job != "quarantined" and not (
+                        job == "indexed_review" and not d.archived_sha256
+                    ):
                         raise ValueError("unsafe_job")
         if before is old:
             await conn.execute(

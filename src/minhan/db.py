@@ -49,7 +49,7 @@ from minhan.domain import (
     ScopeEntry,
     build_scope,
 )
-from minhan.manifest import GAZETTE, ORIGINAL
+from minhan.manifest import GAZETTE, ORIGINAL, WORD
 from minhan.security import Account
 
 SCHEMA_REVISION = "0006_provisions"
@@ -209,7 +209,9 @@ policy = Table(
 )
 # The gazette revises sources only. The original version identities and
 # RAGFlow parent mappings are immutable, including their creation fingerprint.
-registry_pin = case((policy.c.corpus_version == GAZETTE, ORIGINAL), else_=policy.c.corpus_version)
+registry_pin = case(
+    (policy.c.corpus_version.in_((GAZETTE, WORD)), ORIGINAL), else_=policy.c.corpus_version
+)
 
 ingestion_jobs = Table(
     "ingestion_jobs",

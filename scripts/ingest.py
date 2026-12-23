@@ -104,7 +104,7 @@ def filename(d: ValidatedDocument) -> str:
 def inventory_name(d: ValidatedDocument) -> str:
     """A quarantined scan remains physically present, never a new search target."""
     if d.archived_sha256:
-        return f"{d.doc_id}-v{d.version}-{d.archived_sha256[:16]}{d.source.suffix}"
+        return f"{d.doc_id}-v{d.version}-{d.archived_sha256[:16]}{d.registry_source.suffix}"
     return filename(d)
 
 

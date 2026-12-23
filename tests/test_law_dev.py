@@ -383,6 +383,24 @@ async def test_two_provisions_combined_answer_and_partial_rollback(
         )
         assert unsafe.answer == NEUTRAL_REFUSAL and not unsafe.citations
         gateway.assert_awaited_once()
+        pair = "Theo luật thời hạn là bao lâu và tại Minh An nộp phiếu ở đâu?"
+        for legal_first in (True, False):
+            hits = [
+                (Evidence(mapping(a), "one1", exception),),
+                (Evidence(mapping(f), "n", internal),),
+            ]
+            gateway.reset_mock()
+            gateway.side_effect = hits if legal_first else hits[::-1]
+            combined = await runtime.answer(repo, "token", principal, pair, uuid4())
+            assert internal in combined.answer and a.law.excerpt in combined.answer
+            assert "voriginal" not in combined.answer
+            assert len(combined.ranked_chunks) == 1 and len(combined.citations) == 2
+            assert gateway.await_count == 2
+            gateway.assert_awaited_with(pair.split(" và ")[int(legal_first)], scope)
+        gateway.side_effect = None
+        selector.return_value = [0]
+        partial = await runtime.answer(repo, "token", principal, pair, uuid4())
+        assert partial.answer == NEUTRAL_REFUSAL and not partial.citations
         selector.return_value = []
         absent = await runtime.answer(
             repo, "token", principal, "Có quy định nào về 999 tháng?", uuid4()

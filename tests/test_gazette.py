@@ -15,7 +15,7 @@ from minhan.config import IsolatedSettings
 from minhan.db import engine_for, policy, provisions, versions
 from minhan.db import ingestion_jobs as jobs
 from minhan.kb import acl_hash, digest, job_key, legal_page
-from minhan.manifest import GAZETTE, ORIGINAL, ValidatedCorpus
+from minhan.manifest import GAZETTE, ORIGINAL, WORD, ValidatedCorpus
 from minhan.release import CheckedFile, Release, publish
 from scripts.ingest import filename, inventory_name, stage
 from scripts.ocr_law import checkpoint, extraction_mode
@@ -120,7 +120,11 @@ def test_reject_unrelated_delta(bad: str) -> None:
 
 
 @pytest.mark.integration
-async def test_source_revision_round_trip(test_database_dsn: str) -> None:
+@pytest.mark.parametrize("word", [False, True])
+async def test_source_revision_round_trip(test_database_dsn: str, word: bool) -> None:
+    replacement = replace(revised, source=law.source.with_suffix(".docx")) if word else revised
+    revision = ValidatedCorpus((normal, replacement), WORD if word else GAZETTE)
+    assert inventory_name(replacement) == filename(law)
     engine = engine_for(IsolatedSettings(app_env="test", database_url=SecretStr(test_database_dsn)))
     await migrate(engine, "head")
     try:
@@ -153,30 +157,36 @@ async def test_source_revision_round_trip(test_database_dsn: str) -> None:
             f = file_for_internal().model_copy(update={"version_id": internal_id})
             old = receipt(f)
             await publish(conn, corpus, old, old.fingerprint, AS_OF)
-            new = candidate(corpus, target, old, old.fingerprint, AS_OF)
+            new = candidate(corpus, revision, old, old.fingerprint, AS_OF)
             assert new.files == old.files and old.fingerprint != new.fingerprint
             with pytest.raises(ValueError, match="approval_required"):
-                await transition(conn, corpus, target, old, old.fingerprint, old.fingerprint, AS_OF)
+                await transition(
+                    conn, corpus, revision, old, old.fingerprint, old.fingerprint, AS_OF
+                )
             await conn.execute(
                 update(jobs).where(jobs.c.stage == "verified").values(stage="failed")
             )
             with pytest.raises(ValueError, match="unreviewed_job"):
-                await transition(conn, corpus, target, old, old.fingerprint, new.fingerprint, AS_OF)
+                await transition(
+                    conn, corpus, revision, old, old.fingerprint, new.fingerprint, AS_OF
+                )
             assert await conn.scalar(select(policy.c.corpus_version)) == corpus.input_sha256
             assert await conn.scalar(select(func.count()).select_from(jobs)) == 2
             await conn.execute(
                 update(jobs).where(jobs.c.stage == "failed").values(stage="verified")
             )
             for _ in range(2):
-                await transition(conn, corpus, target, old, old.fingerprint, new.fingerprint, AS_OF)
+                await transition(
+                    conn, corpus, revision, old, old.fingerprint, new.fingerprint, AS_OF
+                )
             assert await conn.scalar(select(func.count()).select_from(jobs)) == 3
             assert (
                 await conn.scalar(select(versions.c.sha256).where(~versions.c.active)) == law.sha256
             )
-            assert await conn.scalar(select(policy.c.corpus_version)) == GAZETTE
+            assert await conn.scalar(select(policy.c.corpus_version)) == revision.input_sha256
             assert (
                 await conn.scalar(
-                    select(jobs.c.stage).where(jobs.c.idempotency_key == job_key(revised))
+                    select(jobs.c.stage).where(jobs.c.idempotency_key == job_key(replacement))
                 )
                 == "quarantined"
             )
@@ -207,13 +217,15 @@ async def test_source_revision_round_trip(test_database_dsn: str) -> None:
                 )
             )
             full = new.revise(item)
-            await publish(conn, target, full, full.fingerprint, AS_OF)
+            await publish(conn, revision, full, full.fingerprint, AS_OF)
             assert await conn.scalar(select(provisions.c.release_pin)) == full.fingerprint
             with pytest.raises(ValueError, match="stale_policy"):
-                await transition(conn, target, corpus, new, new.fingerprint, old.fingerprint, AS_OF)
-            await publish(conn, target, new, new.fingerprint, AS_OF)
+                await transition(
+                    conn, revision, corpus, new, new.fingerprint, old.fingerprint, AS_OF
+                )
+            await publish(conn, revision, new, new.fingerprint, AS_OF)
             assert await conn.scalar(select(provisions.c.release_pin)) is None
-            await transition(conn, target, corpus, new, new.fingerprint, old.fingerprint, AS_OF)
+            await transition(conn, revision, corpus, new, new.fingerprint, old.fingerprint, AS_OF)
             assert (
                 await conn.scalar(select(versions.c.sha256).where(~versions.c.active)) == law.sha256
             )

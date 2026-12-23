@@ -22,6 +22,7 @@ from minhan.config import Settings
 from minhan.db import engine_for, mappings, policy, provisions, versions
 from minhan.db import ingestion_jobs as jobs
 from minhan.kb import digest, job_key, legal_page, source
+from minhan.law_word import read_pages, review_pages
 from minhan.live import ATTACK
 from minhan.manifest import ValidatedDocument, safe_path, validate
 from minhan.release import CheckedFile, Provision, Release
@@ -41,8 +42,32 @@ from scripts.ingest import (
 def validate_review(root: Path, d: ValidatedDocument, review: Provision, s: Settings) -> None:
     if not review.covers(d, s.policy_as_of) or ATTACK.search(" ".join(review.excerpt.split())):
         raise ValueError("invalid_review")
-    pdf = PdfReader(io.BytesIO(source(s.dataset_root, d)))
     last = review.last_page or review.page
+    if d.source.suffix == ".docx":
+        if review.ocr_sha256:
+            raise ValueError("unexpected_ocr")
+        if review.embedding_origin:
+            prior = safe_path(root, PurePosixPath(review.embedding_origin)).read_bytes()
+            if hashlib.sha256(prior).hexdigest() != review.embedding_origin or read_pages(
+                prior
+            ) != read_pages(source(s.dataset_root, d)):
+                raise ValueError("embedding_origin_mismatch")
+        number, pages = review_pages(s.dataset_root, d, review.page, last)
+        # Include only the pinned catalog title to disambiguate similar clauses
+        # in retrieval. The rest must match the PDF-backed page text exactly.
+        prefix = f"{d.title} ({number}) — "
+        if not review.excerpt.startswith(prefix):
+            raise ValueError("law_title")
+        validate_pages(review.model_copy(update={"excerpt": review.excerpt[len(prefix) :]}), pages)
+    else:
+        validate_pdf(root, d, review, s, last)
+    validate_evidence(root, review)
+
+
+def validate_pdf(
+    root: Path, d: ValidatedDocument, review: Provision, s: Settings, last: int
+) -> None:
+    pdf = PdfReader(io.BytesIO(source(s.dataset_root, d)))
     if last > len(pdf.pages):
         raise ValueError("invalid_locator")
     if review.ocr_sha256:
@@ -60,6 +85,9 @@ def validate_review(root: Path, d: ValidatedDocument, review: Provision, s: Sett
     else:
         pages = [legal_page(pdf.pages[i].extract_text()) for i in range(review.page - 1, last)]
     validate_pages(review, pages)
+
+
+def validate_evidence(root: Path, review: Provision) -> None:
     for pin in (
         review.approval,
         review.page_review,
@@ -104,7 +132,11 @@ def validate_pages(review: Provision, pages: list[str]) -> None:
         or (not headings and preceding and preceding[-1] != article)
     ):
         raise ValueError("article_mismatch")
-    if parts:
+    if parts == ["khoản 1 và 2"]:
+        markers = re.findall(r"(?<!Điều )(?<!năm )\b([1-9][0-9]*)\.\s", excerpt)
+        if markers != ["1", "2"]:
+            raise ValueError("paragraph_mismatch")
+    elif parts:
         paragraph = parts[0].split()[-1]
         marker = re.search(r"(?<!Điều )\b([1-9][0-9]*)\.\s", excerpt)
         if len(parts) == 1 and (not marker or marker[1] != paragraph):
@@ -192,6 +224,8 @@ async def stage(
     prior = (
         await conn.execute(select(provisions).where(provisions.c.job_key == key))
     ).one_or_none()
+    if review.embedding_origin and (not prior or not prior.chunk_pin):
+        raise ValueError("missing_prior_embedding")
     row = await upload(
         c,
         ds,
