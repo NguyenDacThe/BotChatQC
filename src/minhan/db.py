@@ -50,7 +50,7 @@ from minhan.domain import (
 )
 from minhan.security import Account
 
-SCHEMA_REVISION = "0004_locked"
+SCHEMA_REVISION = "0005_law_qc"
 metadata = MetaData(
     naming_convention={
         "ix": "ix_%(table_name)s_%(column_0_name)s",
@@ -221,7 +221,16 @@ ingestion_jobs = Table(
     ),
     _enum(
         "stage",
-        ("planned", "uploaded", "parsing", "quarantined", "verified", "failed", "indexed_locked"),
+        (
+            "planned",
+            "uploaded",
+            "parsing",
+            "quarantined",
+            "verified",
+            "failed",
+            "indexed_locked",
+            "indexed_review",
+        ),
     ),
 )
 

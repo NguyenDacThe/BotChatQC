@@ -111,6 +111,20 @@ def anchors(lines: list[str]) -> tuple[str, ...]:
     return body[0], body[len(body) // 2], body[-1]
 
 
+def check_legal_anchors(lines: list[str], chunks: Iterable[str]) -> None:
+    """Compare fixed article headings instead of gazette headers and signatures."""
+    headings = [line for line in lines if re.match(r"^Điều [0-9]+\.", line)]
+    normalized = [plain(s) for s in chunks]
+    if not lines:
+        if not any(re.search(r"Điều [0-9]+", s) for s in normalized):
+            raise ValueError("ocr_missing_articles")
+        raise ValueError("scan_reference_required")
+    if len(headings) < 3 or not all(
+        covered(headings[i], normalized) for i in (0, len(headings) // 2, -1)
+    ):
+        raise ValueError("article_anchor_failure")
+
+
 def check_anchors(lines: list[str], chunks: Iterable[str]) -> bool:
     normalized = [plain(s) for s in chunks]
     return all(covered(a, normalized) for a in anchors(lines))

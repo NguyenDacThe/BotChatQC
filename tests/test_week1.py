@@ -434,3 +434,16 @@ def test_v01_schema() -> None:
         "out_of_scope",
     }
     assert {"trace_id", "citations", "ranked_chunks", "bot_version"} <= set(reply["required"])
+
+
+def test_law_qc_requires_all_three_article_locators() -> None:
+    from minhan.kb import check_legal_anchors
+
+    titles = ["Điều 1. Mục đích", "Điều 2. Thời hạn", "Điều 3. Hiệu lực"]
+    check_legal_anchors(["CÔNG BÁO", *titles, "Chữ ký"], titles)
+    with pytest.raises(ValueError, match="article_anchor_failure"):
+        check_legal_anchors(titles, titles[::2])
+    with pytest.raises(ValueError, match="ocr_missing_articles"):
+        check_legal_anchors([], ["Dieu 1. Muc dich"])
+    with pytest.raises(ValueError, match="scan_reference_required"):
+        check_legal_anchors([], titles)

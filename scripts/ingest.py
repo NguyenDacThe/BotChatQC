@@ -28,6 +28,7 @@ from minhan.kb import (
     PROFILE,
     acl_hash,
     check_anchors,
+    check_legal_anchors,
     digest,
     job_key,
     passages,
@@ -199,7 +200,10 @@ async def quality(
         raise ValueError("duplicate_chunk")
     if d.bucket == "G-LOCK":
         return hashes
-    if not check_anchors(passages(blob, d.source.suffix), (r["content"] for r in chunks)):
+    lines = passages(blob, d.source.suffix)
+    if d.kind == "PUBLIC_LAW":
+        check_legal_anchors(lines, (r["content"] for r in chunks))
+    elif not check_anchors(lines, (r["content"] for r in chunks)):
         raise ValueError("anchor_failure")
     return hashes
 
@@ -348,7 +352,10 @@ async def run(settings: Settings, mode: str) -> None:
                     state = await conn.scalar(
                         select(jobs.c.stage).where(jobs.c.idempotency_key == job_key(d))
                     )
-                    if state == "quarantined" and row["ingestion_status"] == "COMPLETED":
+                    if (
+                        state in ("quarantined", "indexed_review")
+                        and row["ingestion_status"] == "COMPLETED"
+                    ):
                         state = "parsing"
                     if state in ("quarantined", "failed"):
                         if d.record_id in PILOT:
@@ -410,7 +417,7 @@ async def run(settings: Settings, mode: str) -> None:
                         continue
                     if not eligible(d):
                         locked = d.bucket == "G-LOCK"
-                        label = "indexed_locked" if locked else "quarantined"
+                        label = "indexed_locked" if locked else "indexed_review"
                         await conn.execute(
                             update(jobs)
                             .where(jobs.c.idempotency_key == job_key(d))
