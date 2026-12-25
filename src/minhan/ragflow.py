@@ -306,6 +306,8 @@ class RAGFlowGateway:
         ):
             raise ServiceError(ErrorCode.STALE_SCOPE)
         self.release.check_scope(scope)
+        if self.recheck:
+            await self.recheck()
         pins = next(f.chunks for f in self.release.files if f.document_id == m.document_id)
         if len(pins) > 20:
             return ()
@@ -376,6 +378,8 @@ class RAGFlowGateway:
                 raise ServiceError(ErrorCode.UNAVAILABLE)
             self.release.check_scope(scope)
             headers["Authorization"] = "Bearer " + key.get_secret_value()
+        if self.recheck:
+            await self.recheck()
         request = {
             "question": question,
             "dataset_ids": sorted({item.dataset_id for item in scope.mappings}),

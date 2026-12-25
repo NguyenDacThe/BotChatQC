@@ -12,11 +12,13 @@ from minhan.config import IsolatedSettings
 from minhan.db import PostgresRepository
 from minhan.domain import NEUTRAL_REFUSAL, AuthorizedScope, Evidence
 from minhan.kb import digest
-from minhan.live import Runtime
+from minhan.live import Passage, Runtime
 from minhan.release import Provision
+from minhan.semantic import SemanticQuery
 from scripts.audit_law import check_part, verified_bytes
 from scripts.stage_law import validate_pages
 from tests.helpers import AS_OF
+from tests.semantic_fixtures import proposal, replay_policy, selection
 from tests.test_gazette import file_for_internal
 from tests.test_law_dev import corpus, extract, internal, mapping, principal, receipt
 
@@ -198,11 +200,23 @@ async def check_answer(
     scope = AuthorizedScope(principal, 1, AS_OF, tuple(map(mapping, files)))
     monkeypatch.setattr(Runtime, "scope", AsyncMock(return_value=scope))
     monkeypatch.setattr("minhan.live.reserve", lambda s: None)
+    monkeypatch.setattr("minhan.live.propose_plan", replay_policy)
     monkeypatch.setattr(
         "minhan.live.RAGFlowGateway.retrieve",
         AsyncMock(return_value=tuple(hits)),
     )
-    selector = AsyncMock(return_value=list(range(len(hits))))
+
+    async def propose(_s: object, _q: str, choices: list[Passage]) -> SemanticQuery:
+        return selection(
+            *(
+                proposal(internal, "location", ref=i)
+                if c.text == internal
+                else proposal(date_text, ref=i)
+                for i, c in enumerate(choices)
+            )
+        )
+
+    selector = AsyncMock(side_effect=propose)
     monkeypatch.setattr("minhan.live.choose", selector)
     repo = AsyncMock(spec=PostgresRepository)
     repo.as_of = AS_OF

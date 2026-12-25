@@ -200,3 +200,17 @@ async def test_local_receipt(
     expected = "ACKNOWLEDGED" if case == "ack" else "UNAVAILABLE"
     assert "langfuse=" + expected in caplog.text
     assert "secret-marker" not in caplog.text + json.dumps(t.payload())
+
+
+@pytest.mark.parametrize(
+    "invalid_day", ["2026-02-29", "20261219", 20261219, "2026-12-19T00:00:00Z", True, ""]
+)
+async def test_strict_policy_date_before_dispatch(invalid_day: object) -> None:
+    def forbidden(req: httpx.Request) -> httpx.Response:
+        pytest.fail("unexpected retrieval")
+
+    model = FixtureModel()
+    async with client_for(authenticated_repo(), httpx.MockTransport(forbidden), model) as c:
+        r = await c.post("/api/v1/chat", headers=HEADERS, json=BODY | dict(as_of_date=invalid_day))
+        assert r.status_code == 422 and r.json()["code"] == "invalid_request"
+        assert not model.calls

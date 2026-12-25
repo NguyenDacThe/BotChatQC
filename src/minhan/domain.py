@@ -50,6 +50,7 @@ AnswerStatus = Literal["answered", "partial", "not_found"]
 class ErrorCode(StrEnum):
     INTERNAL = "internal_error"
     AUTH_REQUIRED = "auth_required"
+    PERSONA_INVALID = "PERSONA_INVALID"
     INVALID_REQUEST = "invalid_request"
     NOT_FOUND = "not_found"
     UNAVAILABLE = "unavailable"

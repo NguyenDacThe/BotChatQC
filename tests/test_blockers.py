@@ -26,6 +26,7 @@ from scripts.ocr_law import checkpoint
 from scripts.seed_personas import seed
 from scripts.stage_law import stage as stage_law
 from tests.helpers import AS_OF, USER, record
+from tests.semantic_fixtures import proposal, replay_policy, selection
 from tests.test_postgres import fixture_corpus, migrate
 
 TITLE = "Chi theo vùng (VND/người)"
@@ -311,8 +312,16 @@ async def test_provision_rollback(test_database_dsn: str, monkeypatch: pytest.Mo
         scoped = await runtime.scope(repo, "token", principal, False)
         assert scoped and len(scoped.mappings) == 2 and scoped.mappings[1].document_id == "extract"
         assert not await runtime.scope(repo, "token", principal, True)
+        tomorrow = AS_OF + timedelta(days=1)
+        dated = await runtime.scope(repo.for_day(tomorrow), "token", principal, False)
+        assert dated and dated.as_of == tomorrow and dated.mappings == (normal_map,)
+        assert law.doc_id not in select_versions(corpus, tomorrow, False, full)
+        assert (await runtime.scope(repo, "token", principal, False)) == scoped
         monkeypatch.setattr("minhan.live.reserve", lambda s: None)
-        monkeypatch.setattr("minhan.live.choose", AsyncMock(return_value=[0]))
+        monkeypatch.setattr("minhan.live.propose_plan", replay_policy)
+        monkeypatch.setattr(
+            "minhan.live.choose", AsyncMock(return_value=selection(proposal(excerpt)))
+        )
         monkeypatch.setattr(
             "minhan.live.RAGFlowGateway.retrieve",
             AsyncMock(return_value=(Evidence(scoped.mappings[1], "part", excerpt),)),
@@ -353,9 +362,10 @@ async def test_runtime_rate_and_empty_selection(old: bool, monkeypatch: pytest.M
     grant = AsyncMock(return_value=scope)
     monkeypatch.setattr(Runtime, "scope", grant)
     monkeypatch.setattr("minhan.live.reserve", lambda s: None)
+    monkeypatch.setattr("minhan.live.propose_plan", replay_policy)
     monkeypatch.setattr("minhan.live.read_passages", lambda s, d: LINES)
     fetch = AsyncMock(return_value=(Evidence(m, "row", HTML),))
-    choose = AsyncMock(return_value=[])
+    choose = AsyncMock(return_value=selection())
     monkeypatch.setattr("minhan.live.RAGFlowGateway.retrieve", fetch)
     monkeypatch.setattr("minhan.live.choose", choose)
     repo = AsyncMock(spec=PostgresRepository)
@@ -404,10 +414,11 @@ async def test_authorized_zone_and_total(monkeypatch: pytest.MonkeyPatch) -> Non
     grant = AsyncMock(return_value=AuthorizedScope(USER, 1, AS_OF, (m,)))
     monkeypatch.setattr(Runtime, "scope", grant)
     monkeypatch.setattr("minhan.live.reserve", lambda s: None)
+    monkeypatch.setattr("minhan.live.propose_plan", replay_policy)
     monkeypatch.setattr("minhan.live.read_passages", lambda s, d: LINES)
     gateway = AsyncMock(return_value=(hit,))
     monkeypatch.setattr("minhan.live.RAGFlowGateway.retrieve", gateway)
-    choose = AsyncMock(return_value=[])
+    choose = AsyncMock(return_value=selection())
     monkeypatch.setattr("minhan.live.choose", choose)
     q = "Tổng trần lưu trú một đêm và ăn một ngày cho T3 vùng B là bao nhiêu?"
     reply = await runtime.answer(repo, "token", USER, q, uuid4())
@@ -417,6 +428,11 @@ async def test_authorized_zone_and_total(monkeypatch: pytest.MonkeyPatch) -> Non
         and reply.citations[0].locator == TITLE + ", T1–T3"
     )
     assert "v1.0]" in reply.answer and "vùng B" in reply.answer
+    # The legacy test originally refused this spelling. SRS 1.0 POL-04 / OQ-05
+    # accepts explicit user quantities independently of their notation.
+    spelled = await runtime.answer(repo, "token", USER, q.replace("một đêm", "ba đêm"), uuid4())
+    assert spelled.status == "answered" and "180 × 3 + 80 = 620 VND/người" in spelled.answer
+    assert spelled.citations[0].version_id == m.version_id
     ambiguous = "Trần lưu trú T3 mỗi đêm?"
     response = await runtime.answer(repo, "token", USER, ambiguous, uuid4())
     assert (
@@ -426,7 +442,7 @@ async def test_authorized_zone_and_total(monkeypatch: pytest.MonkeyPatch) -> Non
     assert not response.citations and not response.ranked_chunks
     for invalid in (
         q.replace("T3", "T8"),
-        q.replace("một đêm", "ba đêm"),
+        q.replace("một đêm", "ba đêm rưỡi"),
         q.replace("vùng B", "vùng C"),
     ):
         assert (await runtime.answer(repo, "token", USER, invalid, uuid4())).status == "refused"

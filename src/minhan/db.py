@@ -52,7 +52,7 @@ from minhan.domain import (
 from minhan.manifest import GAZETTE, ORIGINAL, WORD
 from minhan.security import Account
 
-SCHEMA_REVISION = "0007_session_revoke"
+SCHEMA_REVISION = "0009_acl_sessions"
 metadata = MetaData(
     naming_convention={
         "ix": "ix_%(table_name)s_%(column_0_name)s",
@@ -285,6 +285,22 @@ request_trace = Table(
     CheckConstraint("cost_usd >= 0 AND cost_usd <> 'NaN'::numeric", name="cost"),
 )
 
+citation_sources = Table(
+    "citation_sources",
+    metadata,
+    Column("citation_id", Uuid, primary_key=True),
+    Column(
+        "request_id", ForeignKey("request_trace.request_id", ondelete="CASCADE"), nullable=False
+    ),
+    Column("token_hash", ForeignKey("sessions.token_hash", ondelete="CASCADE"), nullable=False),
+    Column(
+        "version_id", ForeignKey("document_versions.version_id", ondelete="CASCADE"), nullable=False
+    ),
+    Column("locator", Text, nullable=False),
+    Column("historical", Boolean, nullable=False),
+    Column("release_pin", String(64), nullable=False),
+)
+
 eval_runs = Table(
     "eval_runs",
     metadata,
@@ -386,7 +402,14 @@ class PostgresRepository:
             else engine
         )
         self.session = session
+        # The published ACL snapshot and the requested policy day are independent.
         self.as_of = as_of
+        self.reference_date = as_of
+
+    def for_day(self, day: date) -> "PostgresRepository":
+        view = PostgresRepository(self.sessions, self.as_of, session=self.session)
+        view.reference_date = day
+        return view
 
     @asynccontextmanager
     async def transaction(self) -> AsyncIterator[AsyncSession]:
@@ -434,6 +457,8 @@ class PostgresRepository:
         if verified_hash is not None:
             query = query.where(users.c.password_hash == verified_hash)
         async with self.transaction() as conn:
+            # Serialize issuance with publishing even the first policy row.
+            await conn.execute(text("LOCK TABLE policy_state IN SHARE MODE"))
             if (await conn.scalar(query)) is None:
                 return False
             await conn.execute(

@@ -79,14 +79,23 @@ def legal_page(text: str) -> str:
     ).strip()
 
 
+class PDFLines(list[str]):
+    """Original non-blank lines with one-based physical page provenance."""
+
+    def __init__(self, blob: bytes):
+        super().__init__()
+        self.pages: list[int] = []
+        for number, page in enumerate(PdfReader(io.BytesIO(blob)).pages, 1):
+            for line in page.extract_text().splitlines():
+                if content := clean(line):
+                    self.append(content)
+                    self.pages.append(number)
+
+
 def passages(blob: bytes, suffix: str) -> list[str]:
     """Read original paragraphs/rows for QC, never use as a retrieval index."""
     if suffix == ".pdf":
-        raw = [
-            line
-            for page in PdfReader(io.BytesIO(blob)).pages
-            for line in page.extract_text().splitlines()
-        ]
+        return PDFLines(blob)
     else:
         with ZipFile(io.BytesIO(blob)) as z:
             body = ET.fromstring(z.read("word/document.xml")).find("{*}body")  # noqa: S314

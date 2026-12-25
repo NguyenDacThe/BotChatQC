@@ -132,6 +132,7 @@ class Turn:
         self.metadata["acl"] = "SCOPED" if scope else "DENIED"
         if scope:
             self.metadata.update(
+                as_of_date=scope.as_of.isoformat(),
                 epoch=scope.epoch,
                 allowed_count=len(scope.mappings),
                 scope_refs=[uuid5(self.request_id, m.document_id).hex for m in scope.mappings],
@@ -197,6 +198,12 @@ class Turn:
                 "expansion",
                 "dispatched",
                 "scope_refs",
+                "prompt_refs",
+                "claim_types",
+                "missing_parts",
+                "calculation",
+                "partial",
+                "historical",
                 "citations",
                 "sources",
                 "answer_kind",

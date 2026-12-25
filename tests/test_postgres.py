@@ -214,6 +214,10 @@ async def test_migration_seed_acl_constraints_and_sessions(
         async with engine.begin() as conn:
             await conn.execute(update(policy).values(epoch=2))
         assert await repo.scope(staff_hash, principal) is None
+        assert await repo.principal(staff_hash) is None
+        async with engine.begin() as conn:
+            await conn.execute(update(policy).values(epoch=1))
+        assert await repo.principal(staff_hash) is None
         await repo.revoke(staff_hash)
         assert await repo.principal(staff_hash) is None
         expired_hash = "e" * 64

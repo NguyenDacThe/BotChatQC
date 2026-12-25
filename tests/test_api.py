@@ -27,6 +27,7 @@ from tests.helpers import (
     chunk,
     record,
 )
+from tests.semantic_fixtures import policy_plan
 
 pytestmark = [pytest.mark.e2e, pytest.mark.security]
 BODY = {"persona": "P-01", "session_id": session_id(hash_token(TOKEN)), "question": QUESTION}
@@ -52,6 +53,7 @@ def client_for(
             model,
             ExtractiveVerifier(),
             Budget(0.8, 2, 12000, 800, Decimal("0")),
+            policy_plan,
         )
     return httpx.AsyncClient(
         transport=httpx.ASGITransport(app=create_app(settings, repository=repo, pipeline=pipeline)),
