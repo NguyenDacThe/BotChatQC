@@ -71,6 +71,31 @@ class Rate:
         return f"{self.item} vùng {self.zone} mỗi {self.period} ({self.band}): {self.amount} {self.unit}."
 
 
+TOTAL = re.compile(
+    r"(?:tính )?tổng (?:trần )?lưu trú (?:một|1) đêm và (?:phụ cấp )?ăn (?:một|1) ngày "
+    r"cho ([a-z]\d+) (?:ở )?vùng ([a-z])(?: là bao nhiêu)?[?.]?",
+    re.I,
+)
+
+
+def render_total(cells: tuple[Rate, ...], grade: str, zone: str) -> tuple[str, str] | None:
+    rates = [r for r in cells if grade in r.members and r.zone == zone]
+    if len(rates) != 2 or any(r.unit != "VND/người" for r in rates):
+        return None
+    night, day = sorted(rates, key=lambda r: r.period != "đêm")
+    if (
+        (night.period, day.period) != ("đêm", "ngày")
+        or night.band != day.band
+        or night.item.casefold() not in {"lưu trú", "trần lưu trú"}
+        or day.item.casefold() not in {"ăn", "phụ cấp ăn"}
+    ):
+        return None
+    amount = sum(int(r.amount.replace(".", "")) for r in rates)
+    rendered = f"{amount:,}".replace(",", ".")
+    explanation = f"{night.render()} {day.render()} Tổng hai định mức: {night.amount} + {day.amount} = {rendered} VND/người."
+    return explanation, night.band
+
+
 @dataclass(frozen=True)
 class Row:
     header: str

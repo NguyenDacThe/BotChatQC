@@ -47,7 +47,9 @@ services:
     # The signed-in UI checks for updates independently of OSS telemetry.
     extra_hosts:
       - "langfuse.com=127.0.0.1"
+      - "langfuse.com=::1"
       - "eu.posthog.com=127.0.0.1"
+      - "eu.posthog.com=::1"
     environment:
       <<: *runtime
       HOSTNAME: "0.0.0.0"

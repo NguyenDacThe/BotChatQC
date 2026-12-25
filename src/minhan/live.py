@@ -53,7 +53,7 @@ from minhan.ragflow import (
 )
 from minhan.release import Release, select_versions, verify_provision
 from minhan.reserve import reserve
-from minhan.tables import Rate, aligned_rows
+from minhan.tables import TOTAL, Rate, aligned_rows, render_total
 from minhan.tables import describe_cell as describe_cell
 
 STAGE: ContextVar[str] = ContextVar("stage", default="authorization")
@@ -95,12 +95,7 @@ def paired_sources(parts: list[str]) -> dict[bool, str]:
 
 def focus_rates(question: str, choices: list[Passage]) -> tuple[list[Passage], bool]:
     """Resolve conflicts before context pruning. A model cannot override a rate."""
-    total = re.fullmatch(
-        r"(?:tính )?tổng (?:trần )?lưu trú (?:một|1) đêm và (?:phụ cấp )?ăn (?:một|1) ngày "
-        r"cho ([a-z]\d+) (?:ở )?vùng ([a-z])(?: là bao nhiêu)?[?.]?",
-        question,
-        re.I,
-    )
+    total = TOTAL.fullmatch(question)
     if total:
         grade, zone = (s.upper() for s in total.groups())
         # Both operands must be from the same unambiguous aligned source row.
@@ -112,26 +107,16 @@ def focus_rates(question: str, choices: list[Passage]) -> tuple[list[Passage], b
         if len(rows) != 1:
             return [], False
         row = next(iter(rows.values()))
-        rates = [r for r in row.rates if grade in r.members and r.zone == zone]
-        if len(rates) != 2 or any(r.unit != "VND/người" for r in rates):
+        result = render_total(row.rates, grade, zone)
+        if result is None:
             return [], False
-        night, day = sorted(rates, key=lambda r: r.period != "đêm")
-        if (
-            (night.period, day.period) != ("đêm", "ngày")
-            or night.band != day.band
-            or night.item.casefold() not in {"lưu trú", "trần lưu trú"}
-            or day.item.casefold() not in {"ăn", "phụ cấp ăn"}
-        ):
-            return [], False
-        amount = sum(int(r.amount.replace(".", "")) for r in rates)
-        rendered = f"{amount:,}".replace(",", ".")
-        explanation = f"{night.render()} {day.render()} Tổng hai định mức: {night.amount} + {day.amount} = {rendered} VND/người."
+        explanation, band = result
         return [
             replace(
                 row,
                 text=explanation + " " + row.text,
                 cells="",
-                locator=f"{row.locator}, {night.band}",
+                locator=f"{row.locator}, {band}",
             )
         ], True
     matches = {
@@ -681,11 +666,16 @@ class Runtime:
             if turn:
                 turn.reserved(self.settings.call_reserve_usd)
 
+        async def recheck() -> None:
+            if scope != await self.scope(repo, token, user, old):
+                raise ServiceError(ErrorCode.STALE_SCOPE)
+
+        # The approved per-turn maximum covers the initial retrieval and one
+        # selector POST. Extra retrievals reserve separately below. No POST retry.
         await reserve_call()
-        if scope != await self.scope(repo, token, user, old):
-            raise ServiceError(ErrorCode.STALE_SCOPE)
+        await recheck()
         mark("retrieval")
-        gateway = RAGFlowGateway(self.settings, release=self.release)
+        gateway = RAGFlowGateway(self.settings, release=self.release, recheck=recheck)
         evidence = await gateway.retrieve(question, search)
         mark("alignment")
         if scope != await self.scope(repo, token, user, old):
@@ -896,18 +886,27 @@ class Runtime:
             choices[0].rates and not direct and (0 not in indices or len(indices) < 3)
         ):
             return decline("INSUFFICIENT_SELECTION")
-        if not verified_selection(question_clean, choices, indices, direct):
+        reviews = {f.law.key: f.law for f in self.release.files if f.law}
+        reviewed = frozenset(
+            p
+            for p in choices
+            if (key := p.evidence.mapping.provision_key)
+            and (review := reviews.get(key))
+            and (p.locator, p.text) == (review.locator, review.excerpt)
+            and supports_question(review, pair.get(True, question_clean))
+        )
+        if not verified_selection(question_clean, choices, indices, direct, reviewed=reviewed):
             return decline("UNSUPPORTED_EVIDENCE")
         citations = []
         texts = []
-        reviews = {f.law.key: f.law for f in self.release.files if f.law}
         for idx in indices:
             option = choices[idx]
             m = option.evidence.mapping
-            if m.provision_key:
-                if not supports_question(reviews[m.provision_key], pair.get(True, question_clean)):
-                    return decline("PROVISION_MISMATCH")
-            elif pair and not internal_subject(pair[False], option.heading + " " + option.text):
+            if (
+                not m.provision_key
+                and pair
+                and not internal_subject(pair[False], option.heading + " " + option.text)
+            ):
                 return decline("SUBJECT_MISMATCH")
             d = documents[m.logical_id]
             expired = (
