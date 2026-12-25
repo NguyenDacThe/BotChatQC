@@ -498,6 +498,16 @@ def independent_questions(text: str) -> tuple[str, ...]:
         ):
             return separate
         return ()
+    # A standalone nominal lookup can end in '?' without a question word.
+    # Keep the entire sentence, including commas and any local qualifiers.
+    sentences = _sentences(text)
+    if 2 <= len(sentences) <= 8 and all(
+        s.endswith("?")
+        and len(folded(s).split()) >= 3
+        and classify(s) in (Intent.POLICY, Intent.PENDING)
+        for s in sentences
+    ):
+        return tuple(sentences)
     parts = tuple(p.strip() for p in _BOUNDARY.split(text) if folded(p))
     if not 2 <= len(parts) <= 8 or not all(_asks(p) for p in parts):
         return ()

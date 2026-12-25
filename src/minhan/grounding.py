@@ -675,6 +675,7 @@ def independent_claims(
     proposal: "SemanticQuery",
     scope: "AuthorizedScope",
     reviewed: frozenset["Passage"],
+    links: dict[int, set[int]] | None = None,
 ) -> tuple[dict[int, list[Claim]], int]:
     """A missing independent answer cannot grant another passage authority."""
     if not questions or list(map(folded, proposal.parts)) != list(map(folded, questions)):
@@ -682,7 +683,7 @@ def independent_claims(
     result: dict[int, list[Claim]] = {}
     absent = 0
     hints = list(proposal.requests)
-    for question in questions:
+    for group_index, question in enumerate(questions):
         hint: tuple[RequestedMeasure, ...] = ()
         if hints and hints[0].anchored(_normalize(question)):
             hint = (hints.pop(0),)
@@ -706,6 +707,8 @@ def independent_claims(
                     group = result.setdefault(i, [])
                     if claim not in group:
                         group.append(claim)
+                    if links is not None:
+                        links.setdefault(group_index, set()).add(i)
                     matched = True
         if not matched:
             absent += 1

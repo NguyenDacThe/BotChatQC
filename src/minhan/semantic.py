@@ -262,7 +262,15 @@ class QueryPlan:
 
     @property
     def independent(self) -> tuple[str, ...]:
-        return tuple(part.span for part in self.parts) if len(self.parts) > 1 else ()
+        # A shared premise or unresolved reference cannot become a partial answer
+        # just because the planner emitted several spans. Allow a dependent
+        # calculation as one *complete* independent question.
+        if len(self.parts) < 2 or any(p.missing == "reference" for p in self.parts):
+            return ()
+        spans = tuple(part.span for part in self.parts)
+        if any(p.dependent for p in self.parts) and independent_questions(self.question) != spans:
+            return ()
+        return spans
 
     def binds(self, calculation: Calculation) -> bool:
         if self.independent or self.intent != Intent.POLICY:

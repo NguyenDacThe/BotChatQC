@@ -242,17 +242,17 @@ def rate_answer(rate: Rate, question: str) -> str | None:
 
 def missing_rate_input(question: str, rates: set[Rate]) -> str | None:
     """Never infer a grade or region, even if retrieval gave only one row."""
-    q = question.strip(" ?.!")
+    q = folded(question)
     lookup = quantity_lookup(q)
     if lookup:
         q = lookup[0]
-    total = bool(re.search(r"\btổng\b", q, re.I))
+    total = bool(re.search(r"\btong\b", q))
     if total:
         q = _TOTAL_WORDS.sub(" ", q)
     missing = []
     if not re.search(r"\b[a-z]\d+\b", q, re.I):
         missing.append("cấp bậc")
-    if not re.search(r"\bvùng [a-z]\b", q, re.I):
+    if not re.search(r"\bvung [a-z]\b", q):
         missing.append("vùng")
     if total:
         missing.append("số ngày hoặc đêm")
@@ -263,9 +263,9 @@ def missing_rate_input(question: str, rates: set[Rate]) -> str | None:
         if "cấp bậc" in missing:
             probe += " " + rate.members[0]
         if "vùng" in missing:
-            probe += " vùng " + rate.zone
-        if not re.search(r"\b(?:ngày|đêm)\b", probe, re.I):
-            probe += " mỗi " + rate.period
+            probe += " vung " + rate.zone
+        if not re.search(r"\b(?:ngay|dem)\b", probe, re.I):
+            probe += " moi " + folded(rate.period)
         if rate.single_lookup(probe):
             return "Bạn cho biết " + " và ".join(missing) + " để tra định mức được không?"
     return None
