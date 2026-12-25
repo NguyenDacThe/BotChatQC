@@ -213,7 +213,13 @@ def prove_schedule(req: Schedule, q: str, text: str, heading: str = "") -> Fact 
         return None
     if len({activity(m) for m in _ACTIVITY.findall(q)}) != 1:
         return None
-    measures = _measures(text, req.action)
+    # Polarity belongs to the statement supplying the measure. A separate
+    # exclusion (e.g. a non-working day) still qualifies the rendered rule.
+    measures = [
+        measure
+        for statement in re.split(r"(?<=[.!?])\s+", text)
+        for measure in _measures(statement, req.action)
+    ]
     matched = [
         v for v in measures if v.kind == req.kind and (not req.period or v.period == req.period)
     ]
@@ -229,6 +235,8 @@ def prove_schedule(req: Schedule, q: str, text: str, heading: str = "") -> Fact 
     if len(matched) != 1:
         return None
     proof = matched[0]
+    if proof.negative:
+        return None
     if proof.kind != Kind.CLOCK and req.unit and proof.unit != req.unit:
         return None
     if comparator(q) != "exact" and comparator(q) != proof.comparator:

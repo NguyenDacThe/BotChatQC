@@ -372,7 +372,7 @@ async def test_two_provisions_combined_answer_and_partial_rollback(
                 *(
                     proposal(internal, "location", ref=i)
                     if c.text == internal
-                    else proposal("12 ngày", "duration", "12", "ngay", negative=True, ref=i)
+                    else proposal("12 ngày", "duration", "12", "ngay", ref=i)
                     for i, c in enumerate(choices)
                 )
             )

@@ -27,6 +27,26 @@ SHIFT = (
 GRANT = "Nhân viên được nghỉ ốm 7 ngày."
 
 
+def test_scope_of_polarity_is_smaller_than_rendered_schedule() -> None:
+    exclusion = "Chủ nhật không phải ngày công tiêu chuẩn."
+    body = SHIFT + " " + exclusion
+    for question, item in [
+        (
+            "Làm việc những ngày nào?",
+            proposal("thứ Ba đến thứ Bảy", "weekday", "thu ba–thu bay", "weekday"),
+        ),
+        ("Giờ làm việc là mấy giờ?", proposal("08:00 đến 17:00", "clock", "08:00–17:00", "clock")),
+        ("Làm việc mấy tiếng mỗi ngày?", proposal("7 giờ/ngày", "duration", "7", "gio", "ngay")),
+    ]:
+        claims = verified_claims(question, [example(body)], [0], False)
+        assert selection(item).confirms(claims)
+        assert not selection(item.model_copy(update={"negative": True})).confirms(claims)
+        assert exclusion in claims[0][0].text
+    assert not verified_claims(
+        "Làm việc mấy tiếng mỗi ngày?", [example("Không được làm việc 7 giờ/ngày.")], [0], False
+    )
+
+
 @pytest.mark.parametrize(
     ("q", "value", "unit", "period"),
     [

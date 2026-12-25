@@ -1,7 +1,7 @@
 """Bind an extractive answer to a local predicate and its arguments."""
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import StrEnum
 from uuid import UUID
 
@@ -554,4 +554,9 @@ def extract(q: str, body: str, table: bool) -> Fact | None:
     unit = match["unit"]
     if req.unit and not (unit == req.unit or req.unit == "ngay" and unit.startswith("ngay ")):
         return None
-    return fact(body, kind, match["value"].replace(" decimal ", "."), unit)
+    # Keep the surrounding exceptions but use the polarity of the predicate
+    # we checked, not a negation inside a trailing condition.
+    return replace(
+        fact(body, kind, match["value"].replace(" decimal ", "."), unit),
+        negative=context.negative,
+    )
