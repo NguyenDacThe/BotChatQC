@@ -229,6 +229,8 @@ class Evidence:
     mapping: Mapping
     chunk_id: str
     excerpt: str = field(repr=False)
+    # Relevance is query-specific, not part of a chunk's identity.
+    similarity: float | None = field(default=None, compare=False)
 
 
 class RetrievalPort(Protocol):

@@ -12,7 +12,7 @@ from typing import Any
 
 from minhan.config import Settings
 from minhan.db import PostgresRepository, engine_for
-from minhan.domain import PERSONAS, Evidence
+from minhan.domain import PERSONAS, AuthorizedScope, Evidence, Principal
 from minhan.kb import clean, covered, passages, plain, source
 from minhan.live import Runtime, historical
 from minhan.manifest import ValidatedCorpus, validate
@@ -181,7 +181,20 @@ async def retrieve(
     repo = PostgresRepository(engine, s.policy_as_of)
     auth = AuthService(repo, s.session_ttl_seconds)
     files = {f.version_id: f.record for f in runtime.release.files}
-    gateway = RAGFlowGateway(s, release=runtime.release)
+
+    def scoped_gateway(
+        view: PostgresRepository,
+        token: str,
+        principal: Principal,
+        old: bool,
+        scope: AuthorizedScope,
+    ) -> RAGFlowGateway:
+        async def recheck() -> None:
+            if not runtime or await runtime.scope(view, token, principal, old) != scope:
+                raise ValueError("stale")
+
+        return RAGFlowGateway(s, release=runtime.release if runtime else None, recheck=recheck)
+
     results = []
     try:
         for persona in PERSONAS:
@@ -211,6 +224,7 @@ async def retrieve(
                         ):
                             raise ValueError("stale")
                         reserve(s)
+                        gateway = scoped_gateway(view, token, principal, old, scope)
                         evidence = await gateway.retrieve(q, scope)
                     if scope != await runtime.scope(view, token, principal, old):
                         raise ValueError("stale")

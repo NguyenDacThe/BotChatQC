@@ -140,6 +140,24 @@ async def document_pages(
     raise ValueError("inventory_limit")
 
 
+def finalize_ranking(evidence: list[Evidence]) -> tuple[Evidence, ...]:
+    """Only permute equal finite scores in their own slots, never promote an unknown."""
+    positions: dict[float, list[int]] = {}
+    for i, hit in enumerate(evidence):
+        if hit.similarity is not None:
+            positions.setdefault(hit.similarity, []).append(i)
+    result = evidence.copy()
+    for slots in positions.values():
+        if len(slots) > 1:
+            ordered = sorted(
+                (evidence[i] for i in slots),
+                key=lambda e: (e.mapping.logical_id, e.mapping.version_id, e.chunk_id),
+            )
+            for index, hit in zip(slots, ordered, strict=True):
+                result[index] = hit
+    return tuple(result)
+
+
 def validate_response(
     body: Any, scope: AuthorizedScope, release: Release | None = None
 ) -> tuple[Evidence, ...]:
@@ -203,7 +221,7 @@ def validate_response(
             raise ServiceError(ErrorCode.UNSAFE_RESPONSE)
         seen.add(chunk.id)
         counts[chunk.document_id] += 1
-        evidence.append(Evidence(mapping, chunk.id, chunk.content))
+        evidence.append(Evidence(mapping, chunk.id, chunk.content, chunk.similarity))
     aggregate_ids: set[str] = set()
     for item in data.doc_aggs:
         mapping = by_doc.get(item.doc_id)
@@ -222,7 +240,7 @@ def validate_response(
         or (data.total != len(evidence) and (release is None or len(evidence) != 5))
     ):
         raise ServiceError(ErrorCode.UNSAFE_RESPONSE)
-    return tuple(evidence)
+    return finalize_ranking(evidence)
 
 
 async def verify_documents(

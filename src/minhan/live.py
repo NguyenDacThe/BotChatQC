@@ -1003,6 +1003,24 @@ class Runtime:
             if pair:
                 present = {bool(hit.mapping.provision_key) for hit in evidence}
                 queries = [q for legal, q in pair.items() if legal not in present]
+            elif independent and not old and not queries:
+                # Recover only uncovered spans, with the existing two-search ceiling.
+                present_ids = {e.mapping.logical_id for e in evidence}
+                queries = [
+                    part
+                    for part in independent
+                    if explicit_sources(part) - present_ids
+                    or (
+                        len(present_ids) == 1
+                        and not focus_rates(part, choices)[1]
+                        and not any(
+                            verified_claims(part, choices, [i], False, scope=search)
+                            for i, p in enumerate(choices)
+                            if not p.rates
+                        )
+                        and not missing_rate_input(part, {r for p in choices for r in p.rates})
+                    )
+                ][:2]
             if queries:
                 for part in queries:
                     if len(part) < 10:
