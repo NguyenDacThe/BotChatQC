@@ -693,7 +693,8 @@ class Runtime:
             raise ServiceError(ErrorCode.STALE_SCOPE)
         self.release.check_scope(scope)
         current = select_versions(self.corpus, repo.as_of, False)
-        previous = select_versions(self.corpus, repo.as_of, True)
+        day = repo.reference_date
+        selected = select_versions(self.corpus, day, old, self.release)
         files = {f.record: f for f in self.release.files}
         if {m.logical_id for m in scope.mappings} != {
             d.doc_id for d in current.values() if user.persona_id in d.allowed
@@ -709,10 +710,10 @@ class Runtime:
                 or files[d.record_id].version_id != m.version_id
             ):
                 raise ServiceError(ErrorCode.STALE_SCOPE)
-            if old:
-                prior = previous.get(m.logical_id)
-                if not prior or prior.bucket != m.bucket or user.persona_id not in prior.allowed:
-                    continue
+            prior = selected.get(m.logical_id)
+            if not prior or prior.bucket != m.bucket or user.persona_id not in prior.allowed:
+                continue
+            if prior.record_id != d.record_id:
                 f = files[prior.record_id]
                 if f.dataset_id != m.dataset_id:
                     raise ServiceError(ErrorCode.STALE_SCOPE)
@@ -725,7 +726,7 @@ class Runtime:
             for f in self.release.files:
                 if f.law:
                     d = catalog[f.record]
-                    if user.persona_id in d.allowed:
+                    if selected.get(d.doc_id) == d and user.persona_id in d.allowed:
                         result.append(
                             Mapping(
                                 d.doc_id,
@@ -737,7 +738,7 @@ class Runtime:
                                 provision_key=f.law.key,
                             )
                         )
-        expanded = replace(scope, mappings=tuple(result)) if result else None
+        expanded = replace(scope, as_of=day, mappings=tuple(result)) if result else None
         if expanded:
             self.release.check_scope(expanded)
         return expanded
@@ -825,7 +826,7 @@ class Runtime:
         mark("alignment")
         if scope != await self.scope(repo, token, user, old):
             raise ServiceError(ErrorCode.STALE_SCOPE)
-        documents = select_versions(self.corpus, repo.as_of, old, self.release)
+        documents = select_versions(self.corpus, scope.as_of, old, self.release)
 
         async def resolve(e: Evidence, d: ValidatedDocument) -> list[Passage]:
             if (
@@ -846,7 +847,7 @@ class Runtime:
                     or file.law.key != e.mapping.provision_key
                     or file.chunks.get(e.chunk_id) != digest(e.excerpt)
                     or not file.complete()
-                    or not file.law.covers(d, repo.as_of)
+                    or not file.law.covers(d, scope.as_of)
                     or unsafe_content(file.law.excerpt)
                 ):
                     raise ServiceError(ErrorCode.UNSAFE_RESPONSE)
@@ -1104,7 +1105,7 @@ class Runtime:
             d = documents[m.logical_id]
             expired = (
                 f" Hết hiệu lực từ {(d.effective_to + timedelta(days=1)):%d/%m/%Y}."
-                if d.effective_to
+                if d.effective_to and d.effective_to < scope.as_of
                 else ""
             )
             version = "" if m.provision_key else f", v{d.version}"
@@ -1127,7 +1128,12 @@ class Runtime:
         if requested and not missing and requested != {c.doc_id for c in citations}:
             return decline("INCOMPLETE_SOURCES")
         if turn:
-            turn.metadata["missing_parts"] = missing
+            turn.metadata.update(
+                missing_parts=missing,
+                historical=old,
+                calculation=any(" × " in t or " + " in t for t in texts),
+                partial=bool(missing),
+            )
             turn.metadata["claim_types"] = [
                 c.evidence.kind.value for group in claims.values() for c in group
             ]

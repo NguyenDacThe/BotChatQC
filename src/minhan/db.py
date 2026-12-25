@@ -402,7 +402,14 @@ class PostgresRepository:
             else engine
         )
         self.session = session
+        # The published ACL snapshot and the requested policy day are independent.
         self.as_of = as_of
+        self.reference_date = as_of
+
+    def for_day(self, day: date) -> "PostgresRepository":
+        view = PostgresRepository(self.sessions, self.as_of, session=self.session)
+        view.reference_date = day
+        return view
 
     @asynccontextmanager
     async def transaction(self) -> AsyncIterator[AsyncSession]:

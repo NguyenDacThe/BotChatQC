@@ -275,11 +275,12 @@ def select_versions(
     groups = release.laws if release and not historical else {}
     for d in corpus.documents:
         if d.record_id in groups:
-            if (
-                not all(eligible(d, law, as_of) for law in groups[d.record_id])
-                or d.doc_id in result
-            ):
-                raise ValueError("invalid_law_review")
+            # A reviewed provision has its own signed-off day. Omit it
+            # on other days without widening the release to the original law.
+            if not all(eligible(d, law, as_of) for law in groups[d.record_id]):
+                continue
+            if d.doc_id in result:
+                raise ValueError("ambiguous_version")
             result[d.doc_id] = d
             continue
         if not eligible(d) or not d.effective_from or d.effective_from > as_of:
@@ -287,7 +288,7 @@ def select_versions(
         if historical:
             if d.status != "EXPIRED" or not d.effective_to or d.effective_to >= as_of:
                 continue
-        elif d.status != "CURRENT" or d.effective_to:
+        elif d.effective_to is not None and as_of > d.effective_to:
             continue
         if d.doc_id in result:
             raise ValueError("ambiguous_version")

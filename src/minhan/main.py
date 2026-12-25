@@ -5,6 +5,7 @@ import unicodedata
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from datetime import date, datetime, timedelta, timezone
 from time import monotonic
 from typing import Annotated, Literal
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
@@ -60,7 +61,22 @@ def session_id(token_hash: str) -> str:
     return str(uuid5(NAMESPACE_URL, "minhan:session:" + token_hash))
 
 
+def vietnam_today() -> date:
+    return datetime.now(timezone(timedelta(hours=7))).date()
+
+
 class ChatRequest(StrictRequest):
+    as_of_date: date | None = None
+
+    @field_validator("as_of_date", mode="before")
+    @classmethod
+    def policy_day(cls, value: object) -> date | None:
+        if value is None or type(value) is date:
+            return value
+        if isinstance(value, str) and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
+            return date.fromisoformat(value)
+        raise ValueError("Expected YYYY-MM-DD")
+
     persona: str = Field(
         pattern=r"^P-0[1-8]$",
         description="Bắt buộc. Đối chiếu với persona của phiên.",
@@ -470,11 +486,15 @@ def create_app(
             access.token_hash
         ):
             raise ServiceError(ErrorCode.AUTH_REQUIRED)
+        day = body.as_of_date or vietnam_today()
+        if isinstance(access.repo, PostgresRepository):
+            access = Access(access.repo.for_day(day), access.principal, access.token_hash)
         turn = CURRENT.get()
         if turn:
             turn.metadata.update(
+                date_source="request" if body.as_of_date else "system_vn",
                 persona=access.principal.persona_id,
-                as_of_date=config.policy_as_of.isoformat(),
+                as_of_date=day.isoformat(),
                 query_length=len(body.question),
                 question_redacted=turn.redact(body.question),
             )
@@ -502,7 +522,13 @@ def create_app(
                                     token_hash=access.token_hash,
                                     version_id=c.version_id,
                                     locator=c.locator,
-                                    historical=reply._proof.historical,
+                                    historical=reply._proof.historical
+                                    or any(
+                                        d.doc_id == c.doc_id
+                                        and d.version == c.version
+                                        and d.status == "EXPIRED"
+                                        for d in runtime.corpus.documents
+                                    ),
                                     release_pin=reply._proof.kb,
                                 )
                                 for c in reply.citations

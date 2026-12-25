@@ -312,6 +312,11 @@ async def test_provision_rollback(test_database_dsn: str, monkeypatch: pytest.Mo
         scoped = await runtime.scope(repo, "token", principal, False)
         assert scoped and len(scoped.mappings) == 2 and scoped.mappings[1].document_id == "extract"
         assert not await runtime.scope(repo, "token", principal, True)
+        tomorrow = AS_OF + timedelta(days=1)
+        dated = await runtime.scope(repo.for_day(tomorrow), "token", principal, False)
+        assert dated and dated.as_of == tomorrow and dated.mappings == (normal_map,)
+        assert law.doc_id not in select_versions(corpus, tomorrow, False, full)
+        assert (await runtime.scope(repo, "token", principal, False)) == scoped
         monkeypatch.setattr("minhan.live.reserve", lambda s: None)
         monkeypatch.setattr(
             "minhan.live.choose", AsyncMock(return_value=selection(proposal(excerpt)))

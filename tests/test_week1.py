@@ -165,6 +165,7 @@ def test_budget_default_and_durable_slots(tmp_path: Path) -> None:
 async def test_publish_chat_revoke_withdraw(
     test_database_dsn: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setattr("minhan.main.vietnam_today", lambda: AS_OF + timedelta(days=2))
     observed: list[Turn] = []
 
     async def capture(turn: Turn) -> None:
@@ -364,7 +365,7 @@ async def test_publish_chat_revoke_withdraw(
                 assert set(payload["dataset_ids"]) == {"G-NS", "G-ALL"} or payload[
                     "dataset_ids"
                 ] == ["G-NS"]
-                f = files[1] if "cũ" in payload["question"] else files[0]
+                f = files[1] if "1" in payload["document_ids"] else files[0]
                 assert f.document_id in payload["document_ids"]
                 assert not {"0", "1"}.issubset(payload["document_ids"])
                 raw = dict(
@@ -544,6 +545,31 @@ async def test_publish_chat_revoke_withdraw(
                     "verification",
                     "render",
                 } <= {name for name, _, _ in trace.spans}
+            assert trace.metadata["as_of_date"] == (AS_OF + timedelta(days=2)).isoformat()
+            assert trace.metadata["date_source"] == "system_vn"
+            previous = (AS_OF - timedelta(days=1)).isoformat()
+            for day, version in [(previous, "1.0"), (AS_OF.isoformat(), "2.0"), (previous, "1.0")]:
+                replay = await c.post("/api/v1/chat", json=body | dict(as_of_date=day))
+                assert replay.status_code == 200
+                data = replay.json()
+                assert (
+                    data["citations"][0]["version"]
+                    == data["ranked_chunks"][0]["version"]
+                    == version
+                )
+                assert "Hết hiệu lực" not in data["answer"]
+                assert observed[-1].metadata["as_of_date"] == day
+                assert observed[-1].metadata["date_source"] == "request"
+                ref = dict(
+                    request_id=data["request_id"], citation_id=data["citations"][0]["citation_id"]
+                )
+                assert (await c.get(path, params=ref)).content == (
+                    old_path if version == "1.0" else source_path
+                ).read_bytes()
+            before = len(reservations)
+            outside = await c.post("/api/v1/chat", json=body | dict(as_of_date="2001-01-01"))
+            assert outside.json()["status"] == "refused" and not outside.json()["citations"]
+            assert len(reservations) == before
             assert (await c.post("/api/v1/auth/logout", headers=other_headers)).status_code == 204
             assert (await c.get(path, headers=other_headers)).status_code == 401
             assert (await c.get(path.replace("TL-001", "%2e%2e%2fTL-001"))).status_code == 404
@@ -574,11 +600,11 @@ async def test_publish_chat_revoke_withdraw(
             assert denied["prompt_scope_checked"] is True and denied["acl"] == "DENIED"
             assert not {"scope_refs", "prompt_refs", "claim_types", "missing_parts"} & denied.keys()
         async with engine.begin() as conn:
-            assert len(observed) == 8 + 3 + len(actions) + len(binding_cases)
+            assert len(observed) == 8 + 3 + 4 + len(actions) + len(binding_cases)
             assert "private canary" not in str([t.payload() for t in observed])
-            assert len((await conn.execute(select(request_trace))).all()) == 6 + len(actions) + len(
-                binding_cases
-            )
+            assert len((await conn.execute(select(request_trace))).all()) == 6 + 4 + len(
+                actions
+            ) + len(binding_cases)
             await publish(conn, corpus, release, release.fingerprint, AS_OF, withdraw=True)
             assert not await conn.scalar(select(versions.c.active).where(versions.c.active))
     finally:
