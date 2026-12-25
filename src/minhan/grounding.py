@@ -5,7 +5,15 @@ from dataclasses import replace
 from datetime import date
 from typing import TYPE_CHECKING
 
-from minhan.applicability import EffectiveInterval, Rule, Status, requested_status, rules, status
+from minhan.applicability import (
+    EffectiveInterval,
+    Rule,
+    Status,
+    has_condition,
+    requested_status,
+    rules,
+    status,
+)
 from minhan.calculation import compose
 from minhan.chat import explicit_sources
 from minhan.facts import Claim, Kind, clauses, extract, fact, pending
@@ -317,12 +325,7 @@ def _claims(
             interval = EffectiveInterval.parse(p.heading).intersect(rule.effective)
             if rule.status == Status.CURRENT and not interval.covers(day):
                 continue
-            conditional = interval != EffectiveInterval() or bool(
-                re.search(
-                    r"\b(?:neu|chi ap dung|dieu kien|tru khi|ngoai le|phai co|ap dung cho|voi dieu kien|mien la)\b",
-                    folded(c.text),
-                )
-            )
+            conditional = interval != EffectiveInterval() or has_condition(c.text)
             accepted.append(
                 replace(
                     c,
@@ -675,7 +678,7 @@ def independent_claims(
     proposal: "SemanticQuery",
     scope: "AuthorizedScope",
     reviewed: frozenset["Passage"],
-    links: dict[int, set[int]] | None = None,
+    links: dict[int, set[tuple[int, Claim]]] | None = None,
 ) -> tuple[dict[int, list[Claim]], int]:
     """A missing independent answer cannot grant another passage authority."""
     if not questions or list(map(folded, proposal.parts)) != list(map(folded, questions)):
@@ -708,7 +711,7 @@ def independent_claims(
                     if claim not in group:
                         group.append(claim)
                     if links is not None:
-                        links.setdefault(group_index, set()).add(i)
+                        links.setdefault(group_index, set()).add((i, claim))
                     matched = True
         if not matched:
             absent += 1

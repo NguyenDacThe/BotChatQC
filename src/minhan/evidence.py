@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 from datetime import date
 
+from minhan.applicability import conditional_clauses
 from minhan.chat import explicit_sources
 from minhan.domain import AuthorizedScope, Evidence
 from minhan.facts import Claim
@@ -106,21 +107,29 @@ class EvidencePack:
         return True
 
     def bind_claims(
-        self, choices: list[Passage], claims: dict[int, list[Claim]], links: dict[int, set[int]]
+        self,
+        choices: list[Passage],
+        claims: dict[int, list[Claim]],
+        links: dict[int, set[tuple[int, Claim]]],
     ) -> tuple[Witness, ...]:
         if not claims or not self.covered([choices[i] for i in claims]):
             return ()
         bound: list[Witness] = []
+        visible = {m.logical_id for m in self.scope.mappings}
         used_sources = {choices[i].evidence.mapping.logical_id for i in claims}
         for i, proofs in claims.items():
             p = choices[i]
             m = p.evidence.mapping
             for claim in proofs:
-                # A referenced condition is not established by a mere mention in a policy.
-                # It must itself be backed by verified evidence in the same answer.
-                if not explicit_sources(" ".join((claim.text, *claim.qualifiers))).issubset(
-                    used_sources
-                ):
+                # A related-policy note may be quoted only within scope. References
+                # governing this predicate additionally need a verified source.
+                if not explicit_sources(" ".join((claim.text, *claim.qualifiers))) <= visible:
+                    return ()
+                governing = (
+                    claim.predicate_span,
+                    *(part for q in claim.qualifiers for part in conditional_clauses(q)),
+                )
+                if not explicit_sources(" ".join(governing)) <= used_sources:
                     return ()
                 if (claim.source_id, claim.version, claim.locator) != (
                     m.logical_id,
@@ -131,14 +140,14 @@ class EvidencePack:
                 owners = [
                     g
                     for j, g in enumerate(self.groups)
-                    if g.accepts(p) and (not links or i in links.get(j, set()))
+                    if g.accepts(p) and (not links or (i, claim) in links.get(j, set()))
                 ]
                 if not owners:
                     return ()
                 bound.extend(Witness(g, p.reference, self.scope.as_of, claim) for g in owners)
         for j, indices in links.items():
             if not self.groups[j].sources.issubset(
-                choices[i].evidence.mapping.logical_id for i in indices
+                choices[i].evidence.mapping.logical_id for i, _ in indices
             ):
                 return ()
         return tuple(bound)

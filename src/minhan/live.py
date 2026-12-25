@@ -43,6 +43,7 @@ from minhan.domain import (
 )
 from minhan.evidence import EvidencePack
 from minhan.evidence import Passage as Passage
+from minhan.facts import Claim
 from minhan.grounding import independent_claims, operational, verified_claims
 from minhan.intent import (
     Intent,
@@ -1256,7 +1257,7 @@ class Runtime:
             and (p.locator, p.text) == (review.locator, review.excerpt)
             and supports_question(review, pair.get(True, question_clean))
         )
-        links: dict[int, set[int]] = {}
+        links: dict[int, set[tuple[int, Claim]]] = {}
         claims = (
             {}
             if table_parts or (independent and proposal and proposal.parts and not pair)
