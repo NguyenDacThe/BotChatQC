@@ -4,7 +4,7 @@ import re
 from typing import TYPE_CHECKING
 
 from minhan.chat import explicit_sources
-from minhan.facts import Claim, Kind, clauses, extract, fact
+from minhan.facts import Claim, Kind, clauses, extract, fact, pending
 from minhan.intent import folded, unsafe_content
 from minhan.tables import TOTAL, render_total
 
@@ -102,10 +102,15 @@ _RANGE = re.compile(r"\b(\d+) (?:den duoi|toi duoi) (\d+)\b")
 
 
 def _normalize(text: str) -> str:
+    text = re.sub(r"\bđề nghị\b", "yêu cầu", text, flags=re.I)
     text = re.sub(r"\bnhân sự\b", "HR", text, flags=re.I)
     text = re.sub(r"(?<=\d)\.(?=\d{3}\b)", "", text)
+    # Preserve fractional percentages as a single measure in the matching
+    # copy. Neither the integer nor the fractional part can stand alone.
+    text = re.sub(r"(?<=\d)[,.](?=\d{1,2}\s*(?:%|phần trăm))", " decimal ", text, flags=re.I)
     q = folded(text.replace("%", " phan tram "))
     for a, b in (
+        ("ti le", "ty le"),
         ("nguoi lao dong", "nhan vien"),
         ("nghi benh", "nghi om"),
         ("ngay lich", "ngay theo lich"),
@@ -113,11 +118,10 @@ def _normalize(text: str) -> str:
         ("quy trinh", "thu tuc"),
         ("truoc ngay", "truoc khi"),
         ("nghi giua ngay", "nghi trua"),
-        ("de nghi", "yeu cau"),
         ("ngay phep", "ngay nghi phep"),
         ("(?<!nghi )phep nam", "nghi phep nam"),
         ("dong viet nam", "vnd"),
-        ("duoc phe duyet", "da duyet"),
+        ("(?<!chua )(?<!khong )duoc phe duyet", "da duyet"),
         ("da phe duyet", "da duyet"),
         ("truoc luc", "truoc khi"),
     ):
@@ -138,6 +142,12 @@ def _range_matches(query: str, body: str) -> bool:
     return True
 
 
+# A matching clause is a witness, not a publication boundary. Keep the
+# original, bounded article (including its heading) unless a trailing
+# independent charge can be separated without cutting a qualification.
+_CHARGE = re.compile(r"(?:chi phi|le phi|phi xu ly) (?:la )?\d+ (?:vnd|dong)")
+
+
 def _claim(p: "Passage", text: str, q: str = "") -> Claim | None:
     m = p.evidence.mapping
     body = _normalize(text)
@@ -145,11 +155,97 @@ def _claim(p: "Passage", text: str, q: str = "") -> Claim | None:
     bound = extract(q, body, table) if q else fact(body, Kind.POLICY, "", "")
     if not bound or q and not _matches(q, p, text):
         return None
-    return Claim(m.logical_id, m.version_id, p.locator, text, bound)
+    heading = p.heading.strip()
+    unit = p.text
+    if not m.provision_key and pending(_normalize(heading + " " + unit)):
+        return None
+    if q and not table and not m.provision_key:
+        before, hit, after = unit.partition(text)
+        if not hit:
+            return None
+        if not before and _CHARGE.fullmatch(folded(after)):
+            after = ""
+        if bound.kind == Kind.RATE and " tam ung " in q and " tam ung " not in _normalize(unit):
+            return None
+        if bound.kind in {
+            Kind.LEAVE,
+            Kind.RATE,
+            Kind.PROCESSING,
+            Kind.RESPONSE,
+            Kind.BENEFIT,
+            Kind.LIMIT,
+            Kind.FEE,
+        }:
+            # Scope outside the witness may restrict, never extend, a grant.
+            scope = _normalize(heading + " " + before + " " + after)
+            for role in (
+                "thu viec",
+                "cong tac vien",
+                "quan ly",
+                "giam doc",
+                "thuc tap sinh",
+                "truong phong",
+            ):
+                if (
+                    f" {role} " in scope
+                    and f" {role} " not in q
+                    and not re.search(r"\b(?:tru|ngoai le|khong ap dung|rieng)\b", scope)
+                ):
+                    return None
+            if (
+                (
+                    not re.search(r"\b(?:ngoai le|ngoai tru|rieng)\b", scope)
+                    and re.search(
+                        r"\b(?:khong|chua) (?:duoc huong|duoc nghi|ap dung|co hieu luc)\b",
+                        _normalize(before),
+                    )
+                )
+                or re.search(
+                    r"\b(?:khong ap dung cho|ngoai tru|tru) nhan vien\b", _normalize(after)
+                )
+                and " nhan vien " in q
+            ):
+                return None
+        rendered = before + text + after
+        if bound.kind in {
+            Kind.LEAVE,
+            Kind.PROCESSING,
+            Kind.RESPONSE,
+            Kind.BENEFIT,
+            Kind.LIMIT,
+            Kind.FEE,
+        }:
+            # Abstain when the surrounding unit mixes unrelated assertions
+            # with this rule and their attachment cannot be proven.
+            for part in (before, after):
+                if folded(part) and not re.search(
+                    r"\b(?:chi|can|phai|khong|chua|ap dung|duoc|dieu kien|doi tuong|danh cho|doi voi|neu|khi|co|du|tru|ngoai|rieng|tuy nhien|truong hop|nghi|bao truoc|gioi han|yeu cau|xu ly|phan hoi)\b",
+                    folded(part),
+                ):
+                    return None
+    else:
+        rendered = text
+        before = after = ""
+    if re.fullmatch(r"(?:dieu \d+ )?(?:noi dung|muc|khac)?", folded(heading)):
+        heading = ""
+    if heading and not m.provision_key and not rendered.startswith(heading):
+        rendered = rendered + " " + heading if p.rates else heading + " " + rendered
+    inline = re.search(
+        r"\b(?:nếu|khi|với điều kiện|miễn là|ngoại lệ|trừ khi|không áp dụng|chỉ áp dụng|phải có)\b.+",
+        text,
+        re.I,
+    )
+    qualifiers = tuple(
+        v.strip() for v in (heading, before, inline[0] if inline else "", after) if v.strip()
+    )
+    return Claim(m.logical_id, m.version_id, p.locator, rendered, bound, unit, text, qualifiers)
 
 
 def _claims(q: str, p: "Passage") -> list[Claim]:
     # A signed-off legal excerpt is an atomic unit, including exceptions.
+    if p.evidence.mapping.provision_key and re.fullmatch(r" (?:noi dung )?dieu khoan (?:nay )?", q):
+        c = _claim(p, p.text)
+        return [c] if c and _matches(q, p, p.text) else []
     spans = [p.text] if p.evidence.mapping.provision_key else clauses(p.text)
     return [claim for span in spans if (claim := _claim(p, span, q))]
 
@@ -207,9 +303,9 @@ def _matches(q: str, p: "Passage", sentence: str) -> bool:
         if threshold not in body and not (_RANGE.search(body) and threshold.startswith("du ")):
             return False
     for condition in re.findall(r"\b(?:neu|khi|voi dieu kien) (.+?) thi\b", q):
-        if condition not in context and not (
-            _RANGE.search(body) and re.fullmatch(r"(?:da )?du \d+ nam", condition)
-        ):
+        if _RANGE.search(body):
+            condition = re.sub(r"^(?:da )?du \d+ nam\b", "", condition).strip()
+        if condition and condition not in context:
             return False
     for unit in re.findall(rf"\b(?:bao nhieu|may|so) ({_UNITS})\b", q):
         if not re.search(rf"\b\d+ {unit}\b", body) and not (
@@ -278,7 +374,7 @@ def verified_claims(
         or (p.evidence.mapping.provision_key is not None and p not in reviewed)
         or not p.locator.strip()
         or not p.text.strip()
-        or _FAKE.search(p.text + " " + p.locator)
+        or _FAKE.search(" ".join((p.text, p.heading, p.locator)))
         or (re.match(r"^Điều \d+\.", p.heading) and p.heading.split(".")[0] != p.locator)
         for p in chosen
     ):
@@ -335,6 +431,19 @@ def verified_claims(
         if len({p.evidence.mapping for p in choices}) == 1 and len(chosen) == 1:
             return single(chosen[0].text)
         return {}
+    # Keep antecedents of a compound condition with the question they
+    # constrain. A separate selected source cannot satisfy the condition.
+    joined: list[tuple[str, set[str]]] = []
+    for q, refs in reversed(parts):
+        if (
+            joined
+            and re.match(r" (?:lam du|neu) ", q)
+            and not re.search(r"\b(?:thi|bao nhieu|may|bao lau|nao|gi)\b", q)
+        ):
+            tail, ids = joined.pop()
+            q, refs = q + tail.lstrip(), refs | ids
+        joined.append((q, refs))
+    parts = list(reversed(joined))
     used: dict[int, list[Claim]] = {}
     for q, refs in parts:
         values = set()

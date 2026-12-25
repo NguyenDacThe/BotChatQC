@@ -218,6 +218,28 @@ def options(evidence: Evidence, lines: list[str]) -> list[Passage]:
         end = sections[-1] + 1
         while end < len(lines) and not lines[end].endswith("."):
             end += 1
+        # A final article can contain further paragraphs. Stop only at
+        # the boundary of a table, never at its first full stop.
+        while end + 1 < len(lines):
+            following = lines[end + 1]
+            if following.startswith(("Quản lý văn bản", "Phụ lục")):
+                break
+            if (
+                end + 3 < len(lines)
+                and not following.endswith((".", "!", "?", ";", ":"))
+                and (
+                    "<table" in evidence.excerpt.lower()
+                    and following in raw
+                    or re.search(r"\b[A-Z]\d+–[A-Z]\d+\b", lines[end + 3])
+                    and "/" in lines[end + 2]
+                    or following in raw
+                    and lines[end + 2] in raw
+                    and lines[end + 3] in raw
+                    and not lines[end + 2].endswith(".")
+                )
+            ):
+                break
+            end += 1
         if end < len(lines):
             body = clean(" ".join(lines[sections[-1] + 1 : end + 1]))
             if (
@@ -234,7 +256,20 @@ def options(evidence: Evidence, lines: list[str]) -> list[Passage]:
                         heading=lines[sections[-1]],
                     )
                 )
-            if end + 3 < len(lines):
+            if end + 3 < len(lines) and not lines[end + 1].startswith(
+                ("Quản lý văn bản", "Phụ lục")
+            ):
+                # Preserve explicit applicability attached to the table in
+                # the checksum-verified original, even for direct lookups.
+                context = (
+                    body
+                    if re.search(
+                        r"\b(?:áp dụng|điều kiện|ngoại lệ|chỉ dành cho|trừ khi)\b", body, re.I
+                    )
+                    else ""
+                )
+                if len(context) > 1000 or unsafe_content(context):
+                    return choices
                 title, header = lines[end + 1 : end + 3]
                 if title not in raw or len(title) >= 100 or unsafe_content(title + " " + header):
                     return choices
@@ -251,6 +286,7 @@ def options(evidence: Evidence, lines: list[str]) -> list[Passage]:
                                     f"{title}. {aligned.header} — {aligned.raw}",
                                     cells=aligned.description,
                                     rates=aligned.rates,
+                                    heading=context,
                                 )
                             )
                 elif header in raw and "<" not in evidence.excerpt and "/" not in header:
@@ -258,7 +294,11 @@ def options(evidence: Evidence, lines: list[str]) -> list[Passage]:
                         if row.startswith(("Quản lý văn bản", "Phụ lục")):
                             break
                         if row in raw and len(row) < 180 and not unsafe_content(row):
-                            choices.append(Passage(evidence, title, f"{title}. {header} — {row}"))
+                            choices.append(
+                                Passage(
+                                    evidence, title, f"{title}. {header} — {row}", heading=context
+                                )
+                            )
     return choices
 
 

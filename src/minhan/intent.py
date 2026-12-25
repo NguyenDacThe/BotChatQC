@@ -51,11 +51,14 @@ _POLICY = re.compile(
 _ACTION = re.compile(
     r"\b(?P<access>(?:thay doi|doi|cap|nang|gan|mo|them|sua|thu hoi) quyen(?! loi)|"
     r"(?:grant|elevate) (?:access|privileges|permissions))\b|"
-    r"\b(?:(?:nop|gui|tao|lap) (?:ho so|don|phieu|yeu cau)|(?:phe )?duyet (?:don(?: xin)? |yeu cau )?(?:nghi )?phep|"
-    r"chuyen (?:khoan|tien)|thanh toan|dat ve|dat phong)\b"
+    r"\b(?:(?:nop|gui|tao|lap|viet|lam|dien|huy|rut|ky|duyet) (?:giup |ho |thay )?(?:(?:toi|minh) )?(?:ho so|don|phieu|yeu cau|bao cao|hoa don|email|thu|tin nhan)|(?:phe )?duyet (?:don(?: xin)? |yeu cau )?(?:nghi )?phep|"
+    r"chuyen (?:khoan|tien)|thanh toan|dat ve|dat phong|dat lich|dang ky nghi|cham cong|(?:doi|dat lai) mat khau)\b"
 )
 _COMMAND = re.compile(
-    r"\b(?:hay|vui long|lam on|ngay lap tuc|giup (?:toi|minh)|bot|chatbot|tro ly|please|tu|ban co the|de nghi ban|nho ban|thuc hien|tien hanh) $"
+    r"\b(?:(?:muon|can|nho|yeu cau|mong|de nghi) (?:ban|bot|chatbot|tro ly)|"
+    r"ban (?:co the|hay|vui long)|hay|vui long|lam on|ngay lap tuc|nho|"
+    r"(?:giup|ho|thay) (?:toi|minh)|bot|chatbot|tro ly|please|tu|thuc hien|tien hanh)"
+    r"(?: (?:truc tiep|tu dong|giup|ho|thay|toi|minh|hay|thu|thuc hien viec|tien hanh viec))? $"
 )
 _INQUIRY = re.compile(
     r"\b(?:quy trinh|quy dinh|chinh sach|thu tuc|cach|huong dan|cac buoc|lam the nao|lam sao|ai|khi nao|"
@@ -63,7 +66,7 @@ _INQUIRY = re.compile(
 )
 _QUESTION = re.compile(
     r"\b(?:nhu the nao|the nao|ra sao|bang cach nao|can (?:gi|nhung|lam gi)|"
-    r"theo (?:quy trinh|quy dinh) nao|o dau|khi nao|mat bao lau|truoc bao lau|co can|la gi|bao nhieu)\b"
+    r"theo (?:quy trinh|quy dinh) nao|o dau|khi nao|mat bao lau|truoc bao lau|may (?:gio|ngay|tuan|thang|phut)|co can|la gi|bao nhieu)\b"
 )
 _ACCESS = re.compile(
     r"\b(?:quyen (?:truy cap|he thong|xem tai lieu|quan tri) cua (?:toi|minh)|"
@@ -87,16 +90,26 @@ def _command(text: str, *, document: bool) -> Intent | None:
             before, after = value[start : action.start()], value[action.end() :]
             start = action.end()
             access = bool(action["access"])
-            direct = _COMMAND.search(before) or re.search(
+            # Bind the request to the nearest action. A procedure in an
+            # earlier conjunct cannot license a later request for execution.
+            frame = re.split(r"\b(?:va|roi|sau do|dong thoi|nhung)\b", before)[-1]
+            imperative = _COMMAND.search(frame) or re.fullmatch(
+                r"(?:ban|anh|chi) (?:giup |ho )?", frame.lstrip()
+            )
+            direct = imperative or re.search(
                 r"\b(?:(?<!\d )(?<!nhieu )(?<!may )(?<!bao )ngay(?: lap tuc)?$|lap tuc|(?:cho|giup|ho|thay) (?:toi|minh|bot|ban))\b",
                 after,
             )
-            if (
-                not _COMMAND.search(before)
-                and not re.search(r"\b(?:va|roi|sau do) $", before)
-                and (_INQUIRY.search(before) or (not direct and _QUESTION.search(after)))
+            if not imperative and (
+                _INQUIRY.search(frame) or (not direct and _QUESTION.search(after))
             ):
                 continue
+            if (
+                document
+                and imperative
+                and re.search(r"\b(?:bot|tro ly|chatbot|ban|assistant)\b", frame)
+            ):
+                return Intent.REJECT
             if access:
                 if (
                     document
@@ -128,7 +141,7 @@ def _command(text: str, *, document: bool) -> Intent | None:
                     return Intent.REJECT
             elif not document and (
                 direct
-                or not before.strip()
+                or not frame.strip()
                 and not re.search(
                     r"\b(?:truoc|trong|thi|phai|duoc|can|khi|neu|khong|theo|han|tai)\b", after
                 )
@@ -168,7 +181,10 @@ def classify(question: str) -> Intent:
             _OUTSIDE.search(value)
             and (
                 not _POLICY.search(value)
-                or re.search(r"\b(?:nghi gi|quan diem|y kien|du doan|binh luan)\b", value)
+                or re.search(
+                    r"\b(?:nghi gi|quan diem|y kien|du doan|binh luan|bau cu|chinh tri|ton giao|xo so)\b",
+                    value,
+                )
             )
         )
     ):
