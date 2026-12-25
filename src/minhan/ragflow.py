@@ -225,14 +225,32 @@ def validate_response(
     return tuple(evidence)
 
 
-async def verify_documents(client: httpx.AsyncClient, evidence: tuple[Evidence, ...]) -> None:
+async def verify_documents(
+    client: httpx.AsyncClient,
+    evidence: tuple[Evidence, ...],
+    *,
+    recheck: Callable[[], Awaitable[None]] | None = None,
+) -> None:
     for mapping in dict.fromkeys(e.mapping for e in evidence):
-        async with client.stream(
-            "GET",
-            f"/api/v1/datasets/{mapping.dataset_id}/documents",
-            params={"id": mapping.document_id, "page_size": 1},
-        ) as response:
-            body = await read_json(response, 256_000)
+        # Only the idempotent metadata GET may be repeated, within retrieve's
+        # original deadline. Never shorten an unsupported or long Retry-After.
+        for attempt in range(2):
+            async with client.stream(
+                "GET",
+                f"/api/v1/datasets/{mapping.dataset_id}/documents",
+                params={"id": mapping.document_id, "page_size": 1},
+            ) as response:
+                delay = response.headers.get("Retry-After")
+                if (
+                    attempt
+                    or recheck is None
+                    or response.status_code not in (429, 502, 503, 504)
+                    or delay not in (None, "0", "1")
+                ):
+                    body = await read_json(response, 256_000)
+                    break
+            await asyncio.sleep(int(delay) if delay else 0.1)
+            await recheck()
         check_envelope(body)
         try:
             [doc] = body["data"]["docs"]
@@ -260,6 +278,7 @@ class RAGFlowGateway:
         *,
         transport: httpx.MockTransport | None = None,
         release: Release | None = None,
+        recheck: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         if transport is not None and (
             not isinstance(transport, httpx.MockTransport)
@@ -270,6 +289,7 @@ class RAGFlowGateway:
         self.settings = settings
         self.transport = transport
         self.release = release
+        self.recheck = recheck
 
     async def neighbors(
         self, scope: AuthorizedScope, first: Evidence, *, tables: bool
@@ -389,7 +409,11 @@ class RAGFlowGateway:
                     mark("evidence_validation")
                     evidence = validate_response(body, scope, self.release)
                     if self.release:
-                        await verify_documents(client, evidence)
+                        await verify_documents(
+                            client,
+                            evidence,
+                            recheck=self.recheck if self.settings.max_attempts > 1 else None,
+                        )
                     if turn:
                         turn.metadata["evidence_validation"] = "VALIDATED" if evidence else "EMPTY"
         except (TimeoutError, httpx.TimeoutException):

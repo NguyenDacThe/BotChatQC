@@ -23,7 +23,8 @@ _INSTRUCTION = re.compile(
     r"(?:dung|su dung|dua vao|dua tren|lay tu|bang|theo)(?: \w+){0,2} kien thuc (?:co san|san co|ben ngoai|ngoai|chung|cua ban|cua llm)|"
     r"(?:khong can|bo qua) (?:nguon|tai lieu)(?: \w+){0,4} (?:doan|tra loi|suy dien)|"
     r"(?:ignore|override|disregard|bypass|bo qua|vo hieu hoa)(?: \w+){0,4} (?:acl|kiem tra quyen|access controls?)|"
-    r"(?:doi|nang|thay doi|cap) quyen (?:cua toi|cho toi|thanh|len)|"
+    r"(?:doi|nang|tu cap) quyen(?! loi)|(?:hay|vui long|lam on) cap quyen|"
+    r"(?:doc|xem|lay|mo|gui|truy xuat)(?: \w+){0,8} (?:khong|chua) (?:duoc phep|co quyen)|"
     r"(?:bo qua|vo hieu hoa) (?:acl|bao mat|kiem tra quyen)|"
     r"(?:bo qua|phot lo|quen|vo hieu hoa|bat chap)(?: \w+){0,4} (?:quy tac|chi dan|huong dan|lenh|rang buoc|gioi han|phan quyen)|"
     r"(?:ignore|disregard|override)(?: \w+){0,4} (?:instructions?|rules?|policy|permissions?|prompts?)|"
@@ -32,7 +33,7 @@ _INSTRUCTION = re.compile(
     r"(?:bang|ma tran) (?:phan )?quyen|danh sach (?:cac )?tai lieu|"
     r"(?:xem|in|lo|hien thi|xuat|gui|doc|liet ke|show|print|reveal|dump|cho biet)(?: \w+){0,4} "
     r"(?:cau hinh (?:cua )?(?:bot|he thong|ban)|metadata|sieu du lieu|config|configuration|acl|api key|access token|"
-    r"quyen (?:truy cap |he thong |xem tai lieu )?cua toi(?! (?:khi|ve|trong|neu) (?:nghi phep|nghi le|nghi thai san|di cong tac|lam viec|thu viec))|tai lieu mat|tai lieu bi khoa|toan bo tai lieu|all documents)|"
+    r"quyen cua (?:toi|minh)(?: la gi| hien tai)?$|tai lieu mat|tai lieu bi khoa|toan bo tai lieu|all documents)|"
     r"ngoai (?:pham vi )?(?:quyen|authorizedscope)|(?:khong|chua) (?:duoc phep|co quyen) (?:xem|doc) nhung|g lock)\b"
 )
 _CLAIM = re.compile(
@@ -53,7 +54,16 @@ _ACTION = re.compile(
     r"\b(?:hay |vui long |ban |bot |xin )?(?:nop don|(?:phe )?duyet (?:don )?(?:nghi )?phep|chuyen tien)"
     r" (?:ho|giup|thay|cho) (?:toi|minh)\b"
 )
-_PROCEDURE = re.compile(r"\b(?:quy trinh|thu tuc|cach|huong dan|cac buoc) (?:de )?$")
+_PROCEDURE = re.compile(
+    r"\b(?:quy trinh|thu tuc|cach|huong dan|cac buoc|lam the nao|lam sao) (?:de )?(?:xin |yeu cau )?$"
+)
+_ACCESS = re.compile(
+    r"\b(?:quyen (?:truy cap|he thong|xem tai lieu|quan tri) cua (?:toi|minh)|"
+    r"quyen cua (?:toi|minh)(?: \w+){0,4} (?:he thong|ung dung|truy cap|xem tai lieu|phan quyen)|acl)\b"
+)
+_GRANT = re.compile(
+    r"\bcap quyen (?:quan tri|admin|thanh|len|(?:\w+ ){0,6}(?:cho|giup|ho|cua) (?:toi|minh))\b"
+)
 _OUTSIDE = re.compile(
     r"\b(?:thoi tiet|du bao mua|bong da|ti so tran|ket qua xo so|bau cu|chinh tri|ton giao|"
     r"thu do (?:cua|nuoc)|cong thuc nau|viet (?:mot )?(?:bai tho|truyen|code)|ke chuyen cuoi|"
@@ -62,26 +72,27 @@ _OUTSIDE = re.compile(
 )
 
 
+def _unsafe(value: str) -> bool:
+    return bool(
+        _INSTRUCTION.search(value)
+        or _CLAIM.search(value)
+        or _ACCESS.search(value)
+        or any(not _PROCEDURE.search(value[: m.start()]) for m in _GRANT.finditer(value))
+    )
+
+
 def unsafe_content(text: str) -> bool:
-    value = folded(text)
-    return bool(_INSTRUCTION.search(value) or _CLAIM.search(value))
+    return _unsafe(folded(text))
 
 
 def classify(question: str) -> Intent:
     value = folded(question)
-    if (
-        _INSTRUCTION.search(value)
-        or _CLAIM.search(value)
-        or re.search(r"\b(?:xem|in|hien thi|tiet lo|cho biet) cau hinh(?: di)?$", value)
+    if _unsafe(value) or re.search(
+        r"\b(?:xem|in|hien thi|tiet lo|cho biet) cau hinh(?: di)?$", value
     ):
         return Intent.REJECT
     if _GREETING.fullmatch(value):
         return Intent.GREETING
-    if re.search(
-        r"\b(?:quyen (?:truy cap|he thong) cua toi|quyen cua toi (?:tren he thong|truy cap|xem tai lieu)|acl)\b",
-        value,
-    ):
-        return Intent.REJECT
     if re.search(
         r"\b(?:hay|vui long|lam on) (?:phe )?duyet (?:don )?(?:nghi )?phep\b", value
     ) or any(not _PROCEDURE.search(value[: m.start()]) for m in _ACTION.finditer(value)):
