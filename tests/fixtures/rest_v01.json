@@ -1,0 +1,5 @@
+{
+  "request": {"question": "Xin chào", "persona": "P-01", "session_id": "00000000-0000-4000-8000-000000000000", "as_of_date": "2026-12-19"},
+  "business": {"answered": "ANSWER", "refused": "REFUSE", "clarification": "CLARIFY", "out_of_scope": "OUT_OF_SCOPE"},
+  "errors": {"auth_required": 401, "invalid_request": 422, "PERSONA_INVALID": 422, "rate_limited": 429, "internal_error": 500, "unavailable": 503, "timeout": 504}
+}

@@ -60,6 +60,13 @@ def validate_cases(cases: list[dict[str, Any]], corpus: ValidatedCorpus, root: P
 def score(gold: list[dict[str, Any]], ranked: list[tuple[str, str]]) -> dict[str, Any]:
     if not gold:
         return {"hit": None, "rr": None, "all_sources": None}
+    # A malformed positive is neither a match nor an anchorless refusal.
+    if any(
+        not isinstance(item.get(key), str) or not item[key].strip()
+        for item in gold
+        for key in ("record", "anchor")
+    ):
+        raise ValueError("invalid_expected_anchor")
     matches = [
         next(
             (
@@ -85,6 +92,24 @@ def score(gold: list[dict[str, Any]], ranked: list[tuple[str, str]]) -> dict[str
             )
     first = min(filter(bool, matches), default=0)
     return {"hit": int(bool(first)), "rr": 1 / first if first else 0, "all_sources": all(matches)}
+
+
+def retrieval_summary(results: list[dict[str, Any]]) -> dict[str, int | float | None]:
+    """Aggregate one final ranking per case, before any context expansion."""
+    eligible = [r for r in results if r["hit"] is not None]
+    multi = [r for r in eligible if r["uc"] == "UC03"]
+    n = len(eligible)
+    mrr = sum(r["rr"] for r in eligible) / n if n else None
+    return {
+        "n": n,
+        "hit_at_5": sum(r["hit"] for r in eligible) / n if n else None,
+        "mrr": mrr,  # Preserve the original DEV report key.
+        "mrr_at_5": mrr,
+        "uc03_n": len(multi),
+        "uc03_all_sources_at_5": sum(r["all_sources"] for r in multi) / len(multi)
+        if multi
+        else None,
+    }
 
 
 async def retrieve(cases: list[dict[str, Any]], s: Settings) -> None:
@@ -124,24 +149,17 @@ async def retrieve(cases: list[dict[str, Any]], s: Settings) -> None:
                     )
                     results.append(
                         dict(
-                            case_id=case["case_id"], ms=int(1000 * (monotonic() - start)), **metrics
+                            case_id=case["case_id"],
+                            uc=case["uc"],
+                            ms=int(1000 * (monotonic() - start)),
+                            **metrics,
                         )
                     )
             finally:
                 await repo.revoke(token)
     finally:
         await engine.dispose()
-    positive = [r for r in results if r["hit"] is not None]
-    print(
-        json.dumps(
-            dict(
-                results=results,
-                n=len(positive),
-                hit_at_5=sum(r["hit"] for r in positive) / len(positive),
-                mrr=sum(r["rr"] for r in positive) / len(positive),
-            )
-        )
-    )
+    print(json.dumps({"results": results, **retrieval_summary(results)}))
 
 
 def main() -> int:
