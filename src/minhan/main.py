@@ -27,10 +27,12 @@ from minhan.chat import (
     explicit_sources,
     restrict_sources,
     route,
+    scoped_question,
 )
 from minhan.config import Settings
 from minhan.db import PostgresRepository, citation_sources, engine_for, request_trace
 from minhan.domain import NEUTRAL_REFUSAL, PERSONAS, ErrorCode, Persona, Principal, ServiceError
+from minhan.intent import policy_question
 from minhan.kb import source
 from minhan.live import STAGE, STAGES, USAGE, Runtime, historical
 from minhan.observability import CURRENT, TraceMiddleware
@@ -116,7 +118,8 @@ class Access:
 
 _ERROR_DETAILS = {
     ErrorCode.INTERNAL: (500, "Lỗi nội bộ."),
-    ErrorCode.AUTH_REQUIRED: (401, "Phiên đăng nhập không hợp lệ."),
+    ErrorCode.AUTH_REQUIRED: (401, "Phiên đăng nhập không hợp lệ. Vui lòng tạo phiên mới."),
+    ErrorCode.PERSONA_INVALID: (422, "Persona không hợp lệ."),
     ErrorCode.INVALID_REQUEST: (422, "Dữ liệu yêu cầu không hợp lệ."),
     ErrorCode.NOT_FOUND: (404, NEUTRAL_REFUSAL),
     ErrorCode.RATE_LIMITED: (429, "Vui lòng thử lại sau."),
@@ -181,7 +184,7 @@ def create_app(
 
     app = FastAPI(
         title="Minh An Policy RAG — REST v0.1",
-        description="SRS 0.1 • Contract 0.1. Persona và session_id phải khớp phiên Bearer.",
+        description="SRS 1.0 • Contract 0.1. Persona và session_id phải khớp phiên Bearer.",
         version=BOT_VERSION,
         lifespan=lifespan,
         docs_url=None,
@@ -237,7 +240,11 @@ def create_app(
         return _error(request, exc.code)
 
     @app.exception_handler(RequestValidationError)
-    async def validation_error(request: Request, _: RequestValidationError) -> JSONResponse:
+    async def validation_error(request: Request, exc: RequestValidationError) -> JSONResponse:
+        if request.url.path == "/api/v1/chat" and any(
+            error["loc"] == ("body", "persona") for error in exc.errors()
+        ):
+            return _error(request, ErrorCode.PERSONA_INVALID)
         return _error(request, ErrorCode.INVALID_REQUEST)
 
     @app.exception_handler(HTTPException)
@@ -467,6 +474,7 @@ def create_app(
         if turn:
             turn.metadata.update(
                 persona=access.principal.persona_id,
+                as_of_date=config.policy_as_of.isoformat(),
                 query_length=len(body.question),
                 question_redacted=turn.redact(body.question),
             )
@@ -475,6 +483,7 @@ def create_app(
                     kb_version=runtime.release.fingerprint, acl_version=runtime.release.acl
                 )
         async with asyncio.timeout_at(request.state.deadline):
+            body = body.model_copy(update={"question": policy_question(body.question)})
             reply = await answer(request, body, access)
             try:
                 if (
@@ -540,7 +549,10 @@ def create_app(
             )
             if (
                 not current
-                or restrict_sources(current, explicit_sources(body.question)) != proof.scope
+                or restrict_sources(
+                    current, explicit_sources(scoped_question(body.question, current)[0])
+                )
+                != proof.scope
             ):
                 raise ServiceError(ErrorCode.STALE_SCOPE)
             allowed_ids = {m.document_id for m in proof.scope.mappings}

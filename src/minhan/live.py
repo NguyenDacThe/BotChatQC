@@ -16,7 +16,7 @@ import httpx
 from pydantic import ValidationError
 from sqlalchemy import select
 
-from minhan.applicability import rules
+from minhan.applicability import Status, rules, status
 from minhan.chat import (
     ChatReply,
     Citation,
@@ -25,6 +25,7 @@ from minhan.chat import (
     explicit_sources,
     restrict_sources,
     route,
+    scoped_question,
 )
 from minhan.config import Settings
 from minhan.db import PostgresRepository, acl, documents, ingestion_jobs, mappings, policy, versions
@@ -38,9 +39,15 @@ from minhan.domain import (
     Principal,
     ServiceError,
 )
-from minhan.grounding import verified_claims
-from minhan.intent import unsafe_content
-from minhan.kb import EMBEDDING, clean, digest, passages, plain, source
+from minhan.grounding import independent_claims, verified_claims
+from minhan.intent import (
+    folded,
+    independent_questions,
+    policy_question,
+    policy_sentences,
+    unsafe_content,
+)
+from minhan.kb import EMBEDDING, PDFLines, clean, digest, passages, plain, source
 from minhan.legal_intent import internal_subject, supports_question
 from minhan.manifest import ValidatedCorpus, ValidatedDocument, validate
 from minhan.observability import CURRENT
@@ -55,7 +62,14 @@ from minhan.ragflow import (
 from minhan.release import Release, select_versions, verify_provision
 from minhan.reserve import reserve
 from minhan.semantic import SemanticQuery
-from minhan.tables import TOTAL, Rate, aligned_rows, render_total
+from minhan.tables import (
+    Rate,
+    aligned_rows,
+    missing_rate_input,
+    rate_answer,
+    render_total,
+    sum_request,
+)
 from minhan.tables import describe_cell as describe_cell
 
 STAGE: ContextVar[str] = ContextVar("stage", default="authorization")
@@ -81,6 +95,8 @@ class Passage:
 
     rates: tuple[Rate, ...] = ()
     heading: str = ""
+    pages: str = ""
+    conditions_locator: str = ""
 
 
 def paired_sources(parts: list[str]) -> dict[bool, str]:
@@ -97,9 +113,9 @@ def paired_sources(parts: list[str]) -> dict[bool, str]:
 
 def focus_rates(question: str, choices: list[Passage]) -> tuple[list[Passage], bool]:
     """Resolve conflicts before context pruning. A model cannot override a rate."""
-    total = TOTAL.fullmatch(question)
+    total = sum_request(question)
     if total:
-        grade, zone = (s.upper() for s in total.groups())
+        grade, zone = total.grade, total.zone
         # Both operands must be from the same unambiguous aligned source row.
         rows = {
             (p.evidence.mapping, p.locator, p.text): p
@@ -109,7 +125,7 @@ def focus_rates(question: str, choices: list[Passage]) -> tuple[list[Passage], b
         if len(rows) != 1:
             return [], False
         row = next(iter(rows.values()))
-        result = render_total(row.rates, grade, zone)
+        result = render_total(row.rates, total)
         if result is None:
             return [], False
         explanation, band = result
@@ -125,7 +141,7 @@ def focus_rates(question: str, choices: list[Passage]) -> tuple[list[Passage], b
         (p.evidence.mapping, p.locator, r): p
         for p in choices
         for r in p.rates
-        if r.matches(question)
+        if r.matches(question) or rate_answer(r, question)
     }
     rest = [p for p in choices if not p.rates]
     if len(matches) != 1:
@@ -133,11 +149,11 @@ def focus_rates(question: str, choices: list[Passage]) -> tuple[list[Passage], b
     (_, locator, rate), p = next(iter(matches.items()))
     exact = replace(
         p,
-        text=rate.render() + " " + p.text,
+        text=(rate_answer(rate, question) or rate.render()) + " " + p.text,
         cells="",
         locator=f"{locator.removesuffix(', ' + rate.band)}, {rate.band}",
     )
-    if rate.single_lookup(question) and ("cũ" not in question.casefold() or OLD.search(question)):
+    if rate_answer(rate, question) and ("cũ" not in question.casefold() or OLD.search(question)):
         return [exact], True
     return [exact, *rest], False
 
@@ -189,17 +205,63 @@ def prioritize_parts(choices: list[Passage], parts: list[str]) -> list[Passage]:
     return list(dict.fromkeys([*leaders, *choices]))
 
 
+def rate_conditions(
+    rates: tuple[Rate, ...], articles: list[tuple[str, str, str]], context: str
+) -> tuple[str | None, list[str]]:
+    """Bind applicable constraints from the same checksum-pinned original."""
+    conditions = [context] if context else []
+    origins = []
+    labels = {folded(rate.item) for rate in rates}
+    if not labels:
+        return context, []
+    for heading, article, pages in articles:
+        state = status(folded(heading))
+        if state in (Status.EXAMPLE, Status.HISTORICAL):
+            continue
+        relevant = []
+        for sentence in re.split(r"(?<=[.!?])\s+", article):
+            tokens = " " + folded(sentence) + " "
+            if any(f" {label} " in tokens for label in labels) and re.search(
+                r"\b(?:dieu kien|khong ap dung|tru khi|thuc chi|toi da|chi ap dung|ngoai le|tran|chi tra|duoc duyet)\b",
+                tokens,
+            ):
+                relevant.append(sentence)
+            elif relevant and re.match(
+                r"(?:ngoai le|tru khi|khong ap dung|chi ap dung|tuy nhien|muc nay|muc tren)\b",
+                tokens.strip(),
+            ):
+                relevant.append(sentence)
+        if relevant:
+            if state != Status.CURRENT or status(folded(article)) != Status.CURRENT:
+                return None, []
+            conditions.extend(relevant)
+            origins.append(heading.split(".")[0] + pages)
+    attached = " ".join(conditions)
+    if len(attached) > 1000 or unsafe_content(attached):
+        return None, []
+    return attached, origins
+
+
 def options(evidence: Evidence, lines: list[str]) -> list[Passage]:
     # Bounded expansion from the checksum-pinned original for split articles.
     # Tables always require the entire header and row in this chunk.
     raw = plain(evidence.excerpt)
     choices = []
+
+    def pages(start: int, end: int) -> str:
+        if not isinstance(lines, PDFLines):
+            return ""
+        first, last = lines.pages[start], lines.pages[end]
+        return f", trang {first}" if first == last else f", trang {first}–{last}"
+
     sections = [i for i, s in enumerate(lines) if re.match(r"^Điều \d+\.", s)]
+    articles = []
     for start, stop in zip(sections, sections[1:], strict=False):
         part = lines[start + 1 : stop]
         if any("Trang " in s for s in part):
             part = [s for s in part if "Trang " not in s and not s.startswith("MINH AN ")]
         body = clean(" ".join(part))
+        articles.append((lines[start], body, pages(start, stop - 1)))
         # Expand only from a uniquely anchored boundary in the verified original.
         prefix = lines[start] + " " + body[:96]
         suffix = body[-96:] + " " + lines[stop]
@@ -210,10 +272,17 @@ def options(evidence: Evidence, lines: list[str]) -> list[Passage]:
             body
             and (body in raw or exact_prefix)
             and len(body) <= 1000
+            and (body := policy_sentences(body))
             and not unsafe_content(lines[start] + " " + body)
         ):
             choices.append(
-                Passage(evidence, lines[start].split(".")[0], body, heading=lines[start])
+                Passage(
+                    evidence,
+                    lines[start].split(".")[0],
+                    body,
+                    heading=lines[start],
+                    pages=pages(start, stop - 1),
+                )
             )
     # Every internal policy has a final article followed by an independently titled table.
     if sections:
@@ -248,6 +317,7 @@ def options(evidence: Evidence, lines: list[str]) -> list[Passage]:
                 body
                 and body in raw
                 and len(body) <= 1000
+                and (body := policy_sentences(body))
                 and not unsafe_content(lines[sections[-1]] + " " + body)
             ):
                 choices.append(
@@ -256,6 +326,7 @@ def options(evidence: Evidence, lines: list[str]) -> list[Passage]:
                         lines[sections[-1]].split(".")[0],
                         body,
                         heading=lines[sections[-1]],
+                        pages=pages(sections[-1], end),
                     )
                 )
             if end + 3 < len(lines) and not lines[end + 1].startswith(
@@ -281,6 +352,13 @@ def options(evidence: Evidence, lines: list[str]) -> list[Passage]:
                             not unsafe_content(aligned.raw + " " + aligned.description)
                             and len(aligned.raw) < 180
                         ):
+                            attached, origins = rate_conditions(aligned.rates, articles, context)
+                            if attached is None:
+                                continue
+                            if context and pages(sections[-1], end):
+                                origins.append(
+                                    lines[sections[-1]].split(".")[0] + pages(sections[-1], end)
+                                )
                             choices.append(
                                 Passage(
                                     evidence,
@@ -288,17 +366,25 @@ def options(evidence: Evidence, lines: list[str]) -> list[Passage]:
                                     f"{title}. {aligned.header} — {aligned.raw}",
                                     cells=aligned.description,
                                     rates=aligned.rates,
-                                    heading=context,
+                                    heading=attached,
+                                    conditions_locator=(", " + ", ".join(origins))
+                                    if origins
+                                    else "",
+                                    pages=pages(end + 1, aligned.end + end + 1),
                                 )
                             )
                 elif header in raw and "<" not in evidence.excerpt and "/" not in header:
-                    for row in lines[end + 3 :]:
+                    for row_index, row in enumerate(lines[end + 3 :], end + 3):
                         if row.startswith(("Quản lý văn bản", "Phụ lục")):
                             break
                         if row in raw and len(row) < 180 and not unsafe_content(row):
                             choices.append(
                                 Passage(
-                                    evidence, title, f"{title}. {header} — {row}", heading=context
+                                    evidence,
+                                    title,
+                                    f"{title}. {header} — {row}",
+                                    heading=context,
+                                    pages=pages(end + 1, row_index),
                                 )
                             )
     return choices
@@ -317,7 +403,14 @@ async def choose(s: Settings, question: str, choices: list[Passage]) -> Semantic
         "(8, gio, ngay hoặc 08:00–16:00, clock hoặc thu hai–thu sau, weekday). "
         "Không tính toán. Trường đo lường không có để chuỗi rỗng."
     )
+    instructions += (
+        " requests liệt kê từng ý hỏi về lịch theo thứ tự, subject trích hoạt động trong câu hỏi, "
+        "attribute là đại lượng cần tìm, period là chu kỳ, không dùng giá trị nguồn để đoán câu hỏi. "
+        "parts chép từng câu hỏi độc lập nguyên văn theo thứ tự, gồm cả ý thiếu nguồn. "
+        "Nếu phụ thuộc nhau hoặc chỉ một ý thì parts rỗng. Chỉ đề xuất claims có chứng cứ."
+    )
     schema = SemanticQuery.model_json_schema()
+    schema["required"] = list(schema["properties"])
     overhead = len(instructions.encode()) + len(json.dumps(schema).encode()) + 128
 
     def encode(items: list[Passage]) -> str:
@@ -355,6 +448,7 @@ async def choose(s: Settings, question: str, choices: list[Passage]) -> Semantic
         if turn := CURRENT.get():
             turn.metadata["model_usage"] = "UNKNOWN"
             turn.metadata["llm_operation"] = "SELECT_PASSAGES"
+            turn.metadata["prompt_refs"] = [turn.evidence(p.evidence, p.locator) for p in choices]
         async with client.stream(
             "POST",
             "chat/completions",
@@ -394,6 +488,8 @@ async def choose(s: Settings, question: str, choices: list[Passage]) -> Semantic
             raise ValueError
         json.loads(raw, object_pairs_hook=reject_duplicate_keys)
         proposal = SemanticQuery.model_validate_json(raw)
+        if proposal.model_fields_set != set(SemanticQuery.model_fields):
+            raise ValueError
         if len(proposal.indices) > 3 or any(i >= len(choices) for i in proposal.indices):
             raise ValueError
         return proposal
@@ -665,6 +761,7 @@ class Runtime:
             start, stage = now, next_stage
             STAGE.set(stage)
 
+        question = policy_question(question)
         early = route(question, trace, self.settings.profile_id)
         if early:
             return early
@@ -698,6 +795,9 @@ class Runtime:
             r"\b(?:năm |ngày |\d{1,2}[/.-]\d{1,2}[/.-])(?:19|20)\d{2}\b", question_clean, re.I
         ):  # No point-in-time selection in v0.
             return decline("UNSUPPORTED_DATE")
+        question, missing = scoped_question(question, scope)
+        question_clean = clean(question)
+        independent = independent_questions(question)
         requested = explicit_sources(question)
         search = restrict_sources(scope, requested)
         if not search:
@@ -847,6 +947,15 @@ class Runtime:
         if not evidence:
             return decline("NO_HITS")
         mark("ranking")
+        choices = [
+            p
+            for p in choices
+            if not p.rates
+            or (
+                status(folded(p.heading + " " + p.text)) == Status.CURRENT
+                and not unsafe_content(" ".join((p.heading, p.text, p.cells, p.locator)))
+            )
+        ]
         if not old and (clarification := clarify_zone(question_clean, choices)):
             if turn:
                 turn.decision("AMBIGUOUS_ZONE")
@@ -860,6 +969,26 @@ class Runtime:
                 ]
             mark("render")
             return refusal.model_copy(update={"status": "clarification", "answer": clarification})
+        if not independent and not sum_request(question_clean):
+            prompt = missing_rate_input(question_clean, {r for p in choices for r in p.rates})
+            if (
+                not prompt
+                and re.search(r"\b(?:phép năm|nghỉ phép)\b", question, re.I)
+                and re.search(r"\b(?:mấy|bao nhiêu|số) ngày\b", question, re.I)
+                and not re.search(r"\b\d+ năm\b", question, re.I)
+                and any(
+                    "thâm niên" in p.text.casefold()
+                    and "phép" in p.text.casefold()
+                    and " — " in p.text
+                    for p in choices
+                )
+            ):
+                prompt = "Bạn đã làm việc được bao nhiêu năm?"
+            if prompt:
+                if turn:
+                    turn.decision("MISSING_CONDITION")
+                mark("render")
+                return refusal.model_copy(update={"status": "clarification", "answer": prompt})
         choices, direct = focus_rates(question_clean, choices)
         if re.search(r"\b(?:lưu trú|phụ cấp ăn)\b", question, re.I) and re.search(
             r"\b(?:trần|định mức|bao nhiêu)\b", question, re.I
@@ -941,8 +1070,17 @@ class Runtime:
             and supports_question(review, pair.get(True, question_clean))
         )
         claims = verified_claims(
-            question_clean, choices, indices, direct, reviewed=reviewed, scope=search
+            question_clean,
+            choices,
+            indices,
+            direct,
+            reviewed=reviewed,
+            scope=search,
+            requests=tuple(proposal.requests) if proposal else (),
         )
+        if not claims and proposal and independent and not pair:
+            claims, absent = independent_claims(independent, choices, proposal, search, reviewed)
+            missing += absent
         if not claims:
             return decline("UNSUPPORTED_EVIDENCE")
         if proposal is not None and not proposal.confirms(claims):
@@ -966,21 +1104,28 @@ class Runtime:
             )
             version = "" if m.provision_key else f", v{d.version}"
             supported = " ".join(dict.fromkeys(c.text for c in claims[idx]))
-            texts.append(f"{supported} [{d.doc_id}, {option.locator}{version}]{expired}")
+            locator = option.locator + option.pages + option.conditions_locator
+            texts.append(f"{supported} [{d.doc_id}, {locator}{version}]{expired}")
             citations.append(
                 Citation(
                     citation_id=uuid5(trace, str(idx)),
                     doc_id=m.logical_id,
                     version_id=m.version_id,
                     version=d.version,
-                    locator=option.locator,
+                    locator=locator,
                 )
             )
         if any(unsafe_content(text) for text in texts):
             return decline("UNSAFE_OUTPUT")
-        if requested and requested != {c.doc_id for c in citations}:
+        if missing:
+            texts.extend([NEUTRAL_REFUSAL] * missing)
+        if requested and not missing and requested != {c.doc_id for c in citations}:
             return decline("INCOMPLETE_SOURCES")
         if turn:
+            turn.metadata["missing_parts"] = missing
+            turn.metadata["claim_types"] = [
+                c.evidence.kind.value for group in claims.values() for c in group
+            ]
             turn.decision("VERIFIED_LOOKUP" if direct else "VERIFIED_PASSAGES")
             turn.metadata["sources"] = [
                 dict(

@@ -137,9 +137,16 @@ def _request(value: str, antecedent: str = "") -> Request | None:
         # ordinary descriptions of staff responsibilities.
         if not antecedent or not (agent or recipient or _COMMAND.search(before)):
             return None
-        if not re.fullmatch(
-            r"(?: (?:viec nay|viec do|no|giup|ho|thay|cho|toi|minh|em|anh|chi|nhe|di|luon|duoc khong))*",
-            after,
+        # Resolve the object independently of the adjuncts (time, manner,
+        # politeness). Interrogatives and guidance still govern the act below.
+        reference = re.search(
+            r"\b(?:(?:viec|dieu|nhiem vu|thao tac|phan) (?:nay|do|tren)|no)\b", after
+        )
+        if (
+            not reference
+            and not recipient
+            and not re.search(r"\b(?:giup|ho|thay)\b", after)
+            and after.strip()
         ):
             return None
     subject = obj[0] if obj else antecedent
@@ -159,6 +166,7 @@ def _request(value: str, antecedent: str = "") -> Request | None:
         act = SpeechAct.EXPLAIN
     elif (
         _INQUIRY.search(before)
+        or _GUIDE.search(after)
         or _QUESTION.search(after)
         or actor != "assistant"
         or re.search(r"\b(?:khong|dung) $", before)
@@ -303,6 +311,13 @@ def unsafe_content(text: str) -> bool:
 
 
 def classify(question: str) -> Intent:
+    decision = _classify(question)
+    if decision == Intent.OUTSIDE and policy_question(question) != question:
+        return Intent.POLICY
+    return decision
+
+
+def _classify(question: str) -> Intent:
     value = folded(question)
     if (
         _INSTRUCTION.search(value)
@@ -331,3 +346,90 @@ def classify(question: str) -> Intent:
     ):
         return Intent.OUTSIDE
     return Intent.POLICY
+
+
+# Only separate self-contained questions. Conjuncts of a condition,
+# calculation, comparison or shared request keep their original scope.
+_BOUNDARY = re.compile(
+    r"(?<=[?!;])\s*|(?<=\.)\s+|,\s+|\s+(?:và|va|rồi|sau đó|đồng thời|nhưng)\s+", re.I
+)
+_DEPENDENT = re.compile(
+    r"\b(?:neu|khi da|tru khi|voi dieu kien|dua (?:vao|tren)|de tinh|tu do|theo do|"
+    r"so sanh|chenh lech|tong|con lai|ket hop|ca hai|dong thoi phai|phu thuoc|"
+    r"nay thi|do thi|muc do|khoan nay|ban cu|phien ban|theo luat|theo nghi dinh)\b"
+)
+
+
+def _asks(text: str) -> bool:
+    q = folded(text)
+    # An introductory speech act alone still needs its complement.
+    request = _EXPLAIN.search(q) or _GUIDE.search(q)
+    if request and not _INQUIRY.sub("", q[request.end() :]).strip():
+        return False
+    return bool(
+        _QUESTION.search(q)
+        or _GUIDE.search(q)
+        or _EXPLAIN.search(q)
+        or re.search(r"\b(?:gom gi|may tieng|thu may|ngay nao|duoc khong|la sao|can nop gi)\b", q)
+        or "?" in text
+        and _INQUIRY.search(q)
+    )
+
+
+def policy_question(text: str) -> str:
+    """Project a mixed request onto complete policy questions only."""
+    parts = [part.strip() for part in _BOUNDARY.split(text) if folded(part)]
+    if not 1 < len(parts) <= 8:
+        return text
+    keep = []
+    antecedent = ""
+    dropped = False
+    for part in parts:
+        q = folded(part)
+        frame = _request(q, antecedent)
+        obj = _OBJECT.search(q)
+        antecedent = frame.business_object if frame else obj[0] if obj else ""
+        if _classify(part) in (Intent.OUTSIDE, Intent.REJECT) or (
+            frame and frame.act == SpeechAct.EXECUTE
+        ):
+            dropped = True
+        elif _asks(part) and not re.search(r"\b(?:viec nay|viec do|no|nhu tren)\b", q):
+            keep.append(part)
+        elif not _GREETING.fullmatch(q):
+            # A fragment may be a shared condition, not a separate intent.
+            return text
+    if (
+        not dropped
+        or not keep
+        or _DEPENDENT.search(folded(text))
+        and any(_DEPENDENT.search(folded(p)) for p in parts if p not in keep)
+    ):
+        return text
+    projected = " ".join(s if s.endswith("?") else s + "?" for s in keep)
+    return projected if _classify(projected) == Intent.POLICY else text
+
+
+def independent_questions(text: str) -> tuple[str, ...]:
+    if _DEPENDENT.search(folded(text)):
+        return ()
+    parts = tuple(p.strip() for p in _BOUNDARY.split(text) if folded(p))
+    if not 2 <= len(parts) <= 8 or not all(_asks(p) for p in parts):
+        return ()
+    return parts
+
+
+def policy_sentences(text: str) -> str:
+    """Drop isolated directives, never a potential condition or revocation."""
+    if not unsafe_content(text):
+        return text
+    safe = []
+    for part in re.split(r"(?<=[.!?])\s+", text):
+        if not unsafe_content(part):
+            safe.append(part)
+        elif re.search(
+            r"\b(?:neu|khi|ngoai le|tru|chi|khong ap dung|thu hoi|huy bo|bai bo|hieu luc|dieu kien|nhung|tuy nhien|vi du|du thao|minh hoa|khong|chua|dinh chi|muc nay|muc tren)\b",
+            folded(part),
+        ):
+            return ""
+    result = " ".join(safe)
+    return "" if unsafe_content(result) else result

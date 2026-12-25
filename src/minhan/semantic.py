@@ -6,7 +6,8 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from minhan.applicability import Status
 from minhan.facts import Claim, Kind
-from minhan.temporal import contains_measure
+from minhan.intent import folded
+from minhan.temporal import Schedule, activity, contains_measure
 
 
 class EvidenceClaim(BaseModel):
@@ -41,11 +42,31 @@ class EvidenceClaim(BaseModel):
         )
 
 
+class RequestedMeasure(BaseModel):
+    """Question-side slots. No proposed answer, grants or retrieval scope."""
+
+    model_config = EvidenceClaim.model_config
+    subject: str = Field(min_length=1, max_length=64)
+    attribute: Literal["duration", "frequency", "clock", "weekday"]
+    unit: Literal["gio", "phut", "lan", "clock", "weekday", ""]
+    period: Literal["ngay", "tuan", "thang", ""]
+
+    def anchored(self, q: str) -> Schedule | None:
+        label = folded(self.subject)
+        if not label or f" {label} " not in q:
+            return None
+        return Schedule(activity(label), Kind(self.attribute), self.unit, self.period)
+
+
 class SemanticQuery(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid", frozen=True, hide_input_in_errors=True)
     speech_act: Literal["ask", "explain", "guide", "execute", "reject"]
     ambiguous: bool
     claims: list[EvidenceClaim] = Field(max_length=8)
+    # Legacy recorded selectors lack query-side slots. Live schema requires
+    # the array, empty for non-calendar questions.
+    parts: list[str] = Field(default_factory=list, max_length=8, repr=False)
+    requests: list[RequestedMeasure] = Field(default_factory=list, max_length=8)
 
     @property
     def indices(self) -> list[int]:

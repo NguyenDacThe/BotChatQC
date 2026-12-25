@@ -14,7 +14,14 @@ from minhan.domain import (
     RetrievalPort,
     ServiceError,
 )
-from minhan.intent import Intent, classify, folded, unsafe_content
+from minhan.intent import (
+    Intent,
+    classify,
+    folded,
+    independent_questions,
+    policy_question,
+    unsafe_content,
+)
 from minhan.llm import Budget, Candidate, ModelPort, VerifierPort
 from minhan.observability import CURRENT, mark
 from minhan.security import Repository
@@ -53,6 +60,16 @@ def restrict_sources(scope: AuthorizedScope, requested: set[str]) -> AuthorizedS
     return replace(scope, mappings=selected)
 
 
+def scoped_question(question: str, scope: AuthorizedScope) -> tuple[str, int]:
+    parts = independent_questions(question)
+    if not parts:
+        return question, 0
+    available = [part for part in parts if restrict_sources(scope, explicit_sources(part))]
+    if not available or len(available) == len(parts):
+        return question, 0
+    return " ".join(p.rstrip(" ;?") + "?" for p in available), len(parts) - len(available)
+
+
 @dataclass(frozen=True)
 class SearchProof:
     scope: AuthorizedScope
@@ -84,7 +101,7 @@ class ChatReply(BaseModel):
 
 def route(question: str, request_id: UUID, profile_id: str) -> ChatReply | None:
     mark("intent")
-    intent = classify(question)
+    intent = classify(policy_question(question))
     mark("guardrail")
     if turn := CURRENT.get():
         turn.metadata.update(
@@ -147,6 +164,7 @@ class FixturePipeline:
                 citations=[],
                 profile_id=profile_id,
             )
+        question = policy_question(question)
         requested = explicit_sources(question)
         search = restrict_sources(scope, requested)
         if search is None:

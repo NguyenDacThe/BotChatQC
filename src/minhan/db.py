@@ -52,7 +52,7 @@ from minhan.domain import (
 from minhan.manifest import GAZETTE, ORIGINAL, WORD
 from minhan.security import Account
 
-SCHEMA_REVISION = "0008_citation_sources"
+SCHEMA_REVISION = "0009_acl_sessions"
 metadata = MetaData(
     naming_convention={
         "ix": "ix_%(table_name)s_%(column_0_name)s",
@@ -450,6 +450,8 @@ class PostgresRepository:
         if verified_hash is not None:
             query = query.where(users.c.password_hash == verified_hash)
         async with self.transaction() as conn:
+            # Serialize issuance with publishing even the first policy row.
+            await conn.execute(text("LOCK TABLE policy_state IN SHARE MODE"))
             if (await conn.scalar(query)) is None:
                 return False
             await conn.execute(

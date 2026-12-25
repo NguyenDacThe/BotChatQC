@@ -5,7 +5,7 @@ from dataclasses import dataclass, replace
 from enum import StrEnum
 from uuid import UUID
 
-from minhan.applicability import Status
+from minhan.applicability import Status, governing_predicates
 from minhan.intent import folded
 
 
@@ -240,7 +240,7 @@ def clauses(text: str) -> list[str]:
 
 
 def pending(text: str) -> bool:
-    return bool(_PENDING.search(text))
+    return bool(_PENDING.search(governing_predicates(text)))
 
 
 def _policy(q: str, body: str, table: bool) -> bool:

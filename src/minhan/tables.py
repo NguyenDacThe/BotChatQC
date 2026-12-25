@@ -2,6 +2,7 @@
 
 import re
 from dataclasses import dataclass
+from decimal import Decimal
 
 from minhan.intent import folded
 from minhan.kb import clean, plain
@@ -60,7 +61,7 @@ class Rate:
             question.casefold(),
         )
         q = re.sub(
-            r"\b(?:theo|phiên|bản|cũ|hiện hành|của|quy chế|quy định|chính sách|công tác phí|công tác|trần|mức|định mức|tối đa|mỗi|đêm|ngày|cho|là|bao nhiêu|bảng|ở|cấp bậc|cấp|vnd|người)\b",
+            r"\b(?:theo|phiên|bản|cũ|hiện hành|của|quy chế|quy định|chính sách|công tác phí|công tác|phụ cấp|trần|mức|định mức|tối đa|mỗi|đêm|ngày|cho|là|bao nhiêu|bảng|ở|cấp bậc|cấp|vnd|người)\b",
             " ",
             q,
         )
@@ -72,29 +73,158 @@ class Rate:
         return f"{self.item} vùng {self.zone} mỗi {self.period} ({self.band}): {self.amount} {self.unit}."
 
 
-TOTAL = re.compile(
-    r"(?:tính )?tổng (?:trần )?lưu trú (?:một|1) đêm và (?:phụ cấp )?ăn (?:một|1) ngày "
-    r"cho ([a-z]\d+) (?:ở )?vùng ([a-z])(?: là bao nhiêu)?[?.]?",
+@dataclass(frozen=True)
+class SumRequest:
+    grade: str
+    zone: str
+    terms: tuple[tuple[str, int], ...]
+
+
+def sum_request(question: str) -> SumRequest | None:
+    """Shared grade and zone, a period and explicit quantity per operand."""
+    q = question.casefold().strip(" ?.!")
+    grades_found = re.findall(r"\b[a-z]\d+\b", q)
+    zones = re.findall(r"\bvùng ([a-z])\b", q)
+    if len(grades_found) != 1 or len(zones) != 1 or not re.search(r"\b(?:tổng|cộng)\b", q):
+        return None
+    q = re.sub(r"\bmột (?=ngày|đêm)", "1 ", q)
+    q = re.sub(r"\b(?:[a-z]\d+|vùng [a-z])\b", " ", q)
+    parts = re.split(r"\s+(?:và|cộng)\s+", q)
+    if not 2 <= len(parts) <= 3:
+        return None
+    terms = []
+    for part in parts:
+        lookup = quantity_lookup(part)
+        if not lookup:
+            return None
+        label, count = lookup
+        terms.append((f"{label} {grades_found[0]} vùng {zones[0]}", count))
+    return SumRequest(grades_found[0].upper(), zones[0].upper(), tuple(terms))
+
+
+def render_total(cells: tuple[Rate, ...], request: SumRequest) -> tuple[str, str] | None:
+    rates: list[Rate] = []
+    terms = []
+    total = Decimal(0)
+    descriptions = []
+    for label, count in request.terms:
+        matches = [r for r in cells if r.single_lookup(label)]
+        if len(matches) != 1:
+            return None
+        rate = matches[0]
+        if rate in rates or not rate_answer(rate, label) or rates and rate.band != rates[0].band:
+            return None
+        rates.append(rate)
+        terms.append(rate.amount if count == 1 else f"{rate.amount} × {count}")
+        total += Decimal(rate.amount.replace(".", "")) * count
+        descriptions.append(f"{count} {rate.period}")
+    rendered = f"{total:,}".replace(",", ".")
+    explanation = " ".join(r.render() for r in rates)
+    explanation += f" Theo số lượng bạn cung cấp ({', '.join(descriptions)}), {' + '.join(terms)} = {rendered} VND/người."
+    return explanation, rates[0].band
+
+
+_QUANTITY = re.compile(r"\b([1-9][0-9]{0,5})\s+(ngày|đêm)\b", re.I)
+_TOTAL_WORDS = re.compile(r"\b(?:tính tổng|tổng cộng|tổng tiền|tổng|tính|số tiền|trong)\b", re.I)
+
+
+def quantity_lookup(question: str) -> tuple[str, int] | None:
+    """Remove only the explicit multiplier. The rest must pass single_lookup."""
+    values = list(_QUANTITY.finditer(question))
+    if len(values) != 1 or re.search(r"[+*/×−-]|\d[.,]\d", question):
+        return None
+    value = values[0]
+    lookup = _TOTAL_WORDS.sub(" ", question[: value.start()] + value[2] + question[value.end() :])
+    return " ".join(lookup.split()), int(value[1])
+
+
+def multiply(rate: str, count: int, period: str, unit: str) -> str:
+    result = Decimal(rate.replace(".", "")) * count
+    total = f"{result:,}".replace(",", ".")
+    return f"Theo số lượng bạn cung cấp ({count} {period}), {rate} × {count} = {total} {unit}."
+
+
+_DAILY = re.compile(
+    r"(?P<label>[\w ]{2,80}?)\s*(?::|là)?\s*(?P<rate>[1-9]\d{0,2}(?:\.\d{3})*|[1-9]\d*)"
+    r"\s+VND(?P<person>/người)?(?:/| mỗi )(?P<period>ngày|đêm)\.?",
     re.I,
 )
 
 
-def render_total(cells: tuple[Rate, ...], grade: str, zone: str) -> tuple[str, str] | None:
-    rates = [r for r in cells if grade in r.members and r.zone == zone]
-    if len(rates) != 2 or any(r.unit != "VND/người" for r in rates):
+@dataclass(frozen=True)
+class DailyAmount:
+    operand: str
+    period: str
+    formula: str
+
+
+def daily_amount(question: str, text: str) -> DailyAmount | None:
+    """A single unconditional named daily rate, with no hidden table axes."""
+    row = _DAILY.fullmatch(text.strip())
+    request = quantity_lookup(question)
+    if not row or not request:
         return None
-    night, day = sorted(rates, key=lambda r: r.period != "đêm")
-    if (
-        (night.period, day.period) != ("đêm", "ngày")
-        or night.band != day.band
-        or night.item.casefold() not in {"lưu trú", "trần lưu trú"}
-        or day.item.casefold() not in {"ăn", "phụ cấp ăn"}
+    label = folded(row["label"])
+    if not re.fullmatch(r"(?:dinh muc|phu cap|tro cap|ho tro|chi phi)(?: [a-z]+){0,6}", label):
+        return None
+    if re.search(
+        r"\b(?:neu|khi|toi da|tru|cho|chi danh|khong|chua|cap bac|vung|thue|quan ly|thu viec|nhan vien)\b",
+        label,
     ):
         return None
-    amount = sum(int(r.amount.replace(".", "")) for r in rates)
-    rendered = f"{amount:,}".replace(",", ".")
-    explanation = f"{night.render()} {day.render()} Tổng hai định mức: {night.amount} + {day.amount} = {rendered} VND/người."
-    return explanation, night.band
+    lookup, count = request
+    period = row["period"].casefold()
+    q = re.sub(r"\b(?:cho|la|bao nhieu|vnd|cua)\b", " ", folded(lookup))
+    if " ".join(q.split()) != f"{label} {folded(period)}":
+        return None
+    unit = "VND/người" if row["person"] else "VND"
+    return DailyAmount(
+        row["rate"].replace(".", ""), folded(period), multiply(row["rate"], count, period, unit)
+    )
+
+
+def rate_answer(rate: Rate, question: str) -> str | None:
+    if rate.unit != "VND/người" or not re.fullmatch(
+        r"[1-9]\d{0,2}(?:\.\d{3})*|[1-9]\d*", rate.amount
+    ):
+        return None
+    if rate.single_lookup(question):
+        return rate.render()
+    query = quantity_lookup(question)
+    if not query or not rate.single_lookup(query[0]):
+        return None
+    return rate.render() + " " + multiply(rate.amount, query[1], rate.period, rate.unit)
+
+
+def missing_rate_input(question: str, rates: set[Rate]) -> str | None:
+    """Never infer a grade or region, even if retrieval gave only one row."""
+    q = question.strip(" ?.!")
+    lookup = quantity_lookup(q)
+    if lookup:
+        q = lookup[0]
+    total = bool(re.search(r"\btổng\b", q, re.I))
+    if total:
+        q = _TOTAL_WORDS.sub(" ", q)
+    missing = []
+    if not re.search(r"\b[a-z]\d+\b", q, re.I):
+        missing.append("cấp bậc")
+    if not re.search(r"\bvùng [a-z]\b", q, re.I):
+        missing.append("vùng")
+    if total:
+        missing.append("số ngày hoặc đêm")
+    if not missing:
+        return None
+    for rate in rates:
+        probe = q
+        if "cấp bậc" in missing:
+            probe += " " + rate.members[0]
+        if "vùng" in missing:
+            probe += " vùng " + rate.zone
+        if not re.search(r"\b(?:ngày|đêm)\b", probe, re.I):
+            probe += " mỗi " + rate.period
+        if rate.single_lookup(probe):
+            return "Bạn cho biết " + " và ".join(missing) + " để tra định mức được không?"
+    return None
 
 
 @dataclass(frozen=True)
@@ -103,6 +233,7 @@ class Row:
     raw: str
     description: str
     rates: tuple[Rate, ...]
+    end: int
 
 
 def aligned_rows(html: str, title: str, source: list[str]) -> list[Row]:
@@ -213,6 +344,7 @@ def aligned_rows(html: str, title: str, source: list[str]) -> list[Row]:
                 raw,
                 " | ".join(describe_cell(h, v) for h, v in zip(headers, values, strict=True)),
                 tuple(rates),
+                stop,
             )
         )
     if paired and cursor < len(source) and BAND.fullmatch(source[cursor].split()[0]):

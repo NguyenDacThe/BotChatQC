@@ -9,7 +9,7 @@ from minhan.intent import folded
 # The clock grammar deliberately excludes cross-midnight arithmetic.
 _CLOCK = r"(?<!\d)([01]?\d|2[0-3])[:h]([0-5]\d)(?!\d)"
 _INTERVAL = re.compile(_CLOCK + r"\s*(?:đến|den|tới|toi|[-–—])\s*" + _CLOCK, re.I)
-_PERIOD = re.compile(r"\b(?:moi|hang|mot|tren|theo|tung) (ngay|tuan|thang)\b")
+_PERIOD = re.compile(r"\b(?:moi|hang|mot|tren|theo|tung|trong) (ngay|tuan|thang)\b")
 _DURATION = re.compile(
     r"\b(\d+) (gio|tieng|phut|lan)(?: (?:moi|hang|mot|tren|tung) (ngay|tuan|thang))?\b"
 )
@@ -49,27 +49,49 @@ class Schedule:
     period: str
 
 
-def schedule(q: str) -> Schedule | None:
+def period_modifier(q: str) -> bool:
+    return _PERIOD.fullmatch(q.strip()) is not None
+
+
+def schedule(q: str, hint: Schedule | None = None) -> Schedule | None:
     match = _ACTIVITY.search(q)
     calendar = _CALENDAR.search(q)
     frequency = re.search(r"\b(?:may|bao nhieu|so) lan\b", q)
+    # Duration nouns carry a dimension even without an explicit unit.
+    # A selector can resolve an indirect request only with independent
+    # evidence of the activity, a quantity question and a calendar anchor.
+    amount = re.search(r"\b(?:thoi luong|so gio|so phut|tong gio|tong so tieng)\b", q)
+    period = _PERIOD.search(q)
+    indirect = False
+    if hint and hint.kind == Kind.DURATION and period and match:
+        # A missing unit is tolerable. An unbound object (people, wages,
+        # overtime, etc.) is not. Do not let a matching calendar word
+        # turn another quantity into hours.
+        rest = _PERIOD.sub(" ", _ACTIVITY.sub(" ", q))
+        rest = re.sub(r"\b(?:nhan vien|cong ty|theo quy dinh|tieu chuan|la|thi|trong)\b", " ", rest)
+        indirect = " ".join(rest.split()) == "bao nhieu"
     if (
         not match
-        or not (calendar or frequency or _TIME_QUESTION.search(q))
+        or not (calendar or frequency or amount or indirect or _TIME_QUESTION.search(q))
         or _OTHER.search(q)
         or re.search(r"\b(?:may|nhieu|so) ngay lam viec\b", q)
     ):
         return None
     duration = re.search(r"\b(?:bao nhieu (gio|phut)|may (phut)|bao lau)\b", q)
-    period = _PERIOD.search(q)
     if calendar:
         return Schedule(activity(match[0]), Kind.WEEKDAY, "weekday", "")
     if frequency:
         return Schedule(activity(match[0]), Kind.FREQUENCY, "lan", period[1] if period else "")
+    clock = re.search(r"\b(?:khung gio|tu may|bat dau|ket thuc|gio nao)\b", q)
+    if clock and (duration or amount or period):
+        return None
+    unit = next((v for v in duration.groups() if v), "") if duration else ""
+    if amount and not unit:
+        unit = "phut" if "phut" in amount[0] else "gio" if "gio" in amount[0] else ""
     return Schedule(
         activity(match[0]),
-        Kind.DURATION if duration or period else Kind.CLOCK,
-        next((v for v in duration.groups() if v), "") if duration else "gio" if period else "",
+        Kind.DURATION if duration or amount or period else Kind.CLOCK,
+        unit or ("gio" if period and not amount and not indirect else ""),
         period[1] if period else "",
     )
 
@@ -153,6 +175,14 @@ def contains_measure(quote: str, proof: Fact) -> bool:
             (f"{d[1]}–{d[3]}" if d[2] else d[0]) == proof.value
             for d in _DAYS.finditer(folded(quote))
         )
+    if proof.period and proof.unit == "vnd":
+        normalized = folded(quote.replace(".", "").replace("/", " "))
+        return bool(
+            re.search(
+                rf"\b{re.escape(proof.value)} vnd (?:nguoi )?(?:moi )?{re.escape(proof.period)}\b",
+                normalized,
+            )
+        )
     if proof.period:
         return any(
             (m[1], "gio" if m[2] == "tieng" else m[2], m[3])
@@ -186,7 +216,16 @@ def prove_schedule(req: Schedule, q: str, text: str, heading: str = "") -> Fact 
         return None
     if re.search(r"\b(?:gio|phut) moi\b", q) and not req.period:
         return None
-    if len(set(_PERIOD.findall(q))) > 1:
+    if (
+        len(set(_PERIOD.findall(q))) > 1
+        or re.search(r"\b(?:tong cong|tong so)\b", q)
+        and (not req.period or req.kind not in (Kind.DURATION, Kind.FREQUENCY))
+    ):
+        return None
+    if re.search(
+        r"\b(?:tien|chi phi|thu nhap|luong theo|tinh tong|cong lai|nhan voi|binh quan|trung binh|chenh lech|quy doi|chia cho)\b",
+        q,
+    ):
         return None
     roles = set(_ROLE.findall(q))
     context = set(_ROLE.findall(body))

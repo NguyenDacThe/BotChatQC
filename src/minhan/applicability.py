@@ -50,7 +50,75 @@ _BREAK = re.compile(
 )
 
 
+# Bind a statement about a prior rule to its predicate, not to the
+# document's release date. Unknown restrictions on use cannot be read
+# as permission. A named exception is kept in the rendered assertion.
+_REFERENCE = re.compile(
+    r"\b(?:muc|so lieu|con so|quy dinh|dieu khoan|quyen loi|thong tin|noi dung|chinh sach|dinh muc) "
+    r"(?:nay|tren|neu tren|do|vua neu)\b"
+)
+_PURPOSE = re.compile(
+    r"\b(?:chi (?:la |de |dung cho |dung de |phuc vu )?|duy nhat |danh rieng cho |phuc vu |nham |(?:su )?dung de |de )"
+    r"(?:dien tap|mo phong|thu nghiem|thuc hanh|huan luyen|dao tao|tham khao|vi du|minh hoa)\b"
+)
+_ASSERTED = re.compile(
+    r"^(?:(?:van|dang|da|duoc|co|tiep tuc|se|hien|chi|la) )*"
+    r"(?:ap dung|hieu luc|thi hanh|bat buoc|co gia tri|duoc huong|yeu cau|quy dinh|danh cho)\b"
+)
+_DENIAL = re.compile(
+    r"\b(?:khong|chua) (?:duoc |con |the )*(?:su dung|dung|ap dung|thi hanh|co gia tri)\b"
+)
+_EXCLUDED_GROUP = re.compile(
+    r"^cho (?:nhan vien|nguoi lao dong|quan ly|giam doc|thuc tap sinh|cong tac vien|nguoi|doi tuong|lao dong|truong phong|bo phan|nhom|truong hop (?:khong|chua|co))\b"
+)
+
+
+def _governing_status(text: str) -> Status | None:
+    # A regulated activity can itself be training or testing. Only a
+    # purpose predicate governing the datum can make it illustrative.
+    if _PURPOSE.search(text):
+        return Status.EXAMPLE
+    for denial in _DENIAL.finditer(text):
+        target = text[denial.end() :].strip()
+        if (
+            denial[0].endswith("dung")
+            and not denial[0].endswith("ap dung")
+            and target
+            and not (
+                _REFERENCE.search(text[: denial.start()])
+                or target.startswith(("de ", "cho ", "lam ", "trong ", "vao "))
+            )
+        ):
+            # A business prohibition with its own object is not a denial of
+            # the surrounding rule (e.g. do not use personal information).
+            continue
+        if not _EXCLUDED_GROUP.match(target) and not target.startswith(("neu ", "khi ")):
+            return Status.INAPPLICABLE
+    for ref in _REFERENCE.finditer(text):
+        predicate = text[ref.end() :].strip()
+        if _DENIAL.match(predicate) or _ASSERTED.match(predicate):
+            continue
+        if re.match(
+            r"(?:chua|khong) (?:he |tung |bi )*(?:huy|bai bo|thu hoi|dinh chi|het hieu luc)\b",
+            predicate,
+        ):
+            continue
+        if predicate and not predicate[0].isdigit():
+            return Status.UNKNOWN
+    return None
+
+
+def governing_predicates(text: str) -> str:
+    """An excluded class of expired inputs is not a revocation predicate."""
+    return re.sub(
+        r"\bkhong (?:su )?dung (?:bieu mau hoac )?(?:phien ban|van ban|bieu mau|chung tu) (?:da )?het hieu luc\b",
+        "loai tru dau vao",
+        text,
+    )
+
+
 def status(text: str) -> Status:
+    text = governing_predicates(text)
     if _DOUBLE.search(text):
         return Status.UNKNOWN
     for change in _REMOVED.finditer(text):
@@ -69,6 +137,8 @@ def status(text: str) -> Status:
         return Status.EXAMPLE
     if _UNCERTAIN.search(text):
         return Status.UNKNOWN
+    if governing := _governing_status(text):
+        return governing
     if _HISTORY.search(text):
         return Status.HISTORICAL
     return Status.CURRENT

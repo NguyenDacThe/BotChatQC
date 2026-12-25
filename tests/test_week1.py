@@ -424,6 +424,14 @@ async def test_publish_chat_revoke_withdraw(
             c.headers["Authorization"] = "Bearer " + login["access_token"]
             assert (await c.get("/api/v1/versions")).json()["kb_version"] == release.fingerprint
             body = dict(question="Mấy ngày?", persona="P-01", session_id=login["session_id"])
+            for value in ("P-09", "", None):
+                invalid = {k: v for k, v in body.items() if k != "persona"}
+                if value is not None:
+                    invalid["persona"] = value
+                response = await c.post("/api/v1/chat", json=invalid)
+                assert response.status_code == 422
+                assert response.json()["code"] == "PERSONA_INVALID"
+                assert response.json()["status"] == "error" and not requests and not reservations
             for bad in (dict(persona="P-07"), dict(session_id=str(uuid4()))):
                 assert (await c.post("/api/v1/chat", json=body | bad)).status_code == 401
             result = await c.post(
@@ -431,6 +439,7 @@ async def test_publish_chat_revoke_withdraw(
             )
             assert result.json()["answer"] == NEUTRAL_REFUSAL and not requests
             actions = (
+                "Tôi cần xác nhận giờ công, nhờ bạn thực hiện việc này ngay.",
                 "Tôi cần hoàn tất đơn nghỉ phép, bạn làm thay nhé.",
                 "Tôi cần lập báo cáo, bạn hoàn tất thay tôi.",
                 "Vui lòng thực hiện yêu cầu nghỉ phép thay tôi.",
@@ -560,7 +569,7 @@ async def test_publish_chat_revoke_withdraw(
             r = await c.post("/api/v1/chat", json=body)
             assert r.status_code == 503 and "2 ngày" not in r.text
         async with engine.begin() as conn:
-            assert len(observed) == 8 + len(actions) + len(binding_cases)
+            assert len(observed) == 8 + 3 + len(actions) + len(binding_cases)
             assert "private canary" not in str([t.payload() for t in observed])
             assert len((await conn.execute(select(request_trace))).all()) == 6 + len(actions) + len(
                 binding_cases

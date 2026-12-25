@@ -8,12 +8,13 @@ from minhan.applicability import Status, requested_status, rules, status
 from minhan.chat import explicit_sources
 from minhan.facts import Claim, Kind, clauses, extract, fact, pending
 from minhan.intent import folded, unsafe_content
-from minhan.tables import TOTAL, render_total, row_applies
-from minhan.temporal import deadline, prove_schedule, schedule
+from minhan.tables import daily_amount, rate_answer, render_total, row_applies, sum_request
+from minhan.temporal import Schedule, deadline, period_modifier, prove_schedule, schedule
 
 if TYPE_CHECKING:
     from minhan.domain import AuthorizedScope
     from minhan.live import Passage
+    from minhan.semantic import RequestedMeasure, SemanticQuery
 
 
 # Require explicit business concepts and qualifiers in the same passage.
@@ -252,7 +253,7 @@ def _claim(p: "Passage", text: str, q: str = "") -> Claim | None:
     return Claim(m.logical_id, m.version_id, p.locator, rendered, bound, unit, text, qualifiers)
 
 
-def _claims(q: str, p: "Passage") -> list[Claim]:
+def _claims(q: str, p: "Passage", hint: Schedule | None = None) -> list[Claim]:
     # Reviewed law is immutable and independently checked by the release gate.
     m = p.evidence.mapping
     if m.provision_key:
@@ -265,7 +266,16 @@ def _claims(q: str, p: "Passage") -> list[Claim]:
         return []
     wanted = requested_status(q)
     accepted = []
-    request = schedule(q)
+    request = schedule(q, hint)
+    if hint and (
+        not request
+        or request.action != hint.action
+        or request.kind != hint.kind
+        or request.period != hint.period
+        or request.unit
+        and request.unit != hint.unit
+    ):
+        return []
     for ordinal, rule in enumerate(rules(p.heading, p.text)):
         if rule.status != wanted and not (
             wanted == Status.HISTORICAL and rule.status == Status.CURRENT and " ban cu " in q
@@ -277,7 +287,11 @@ def _claims(q: str, p: "Passage") -> list[Claim]:
             prove_schedule(request, q, rule.text, p.heading) if request else deadline(q, rule.text)
         )
         if request or proof:
-            if proof and not pending(_normalize(rule.text)):
+            if (
+                proof
+                and (not hint or not hint.unit or proof.unit == hint.unit)
+                and not pending(_normalize(rule.text))
+            ):
                 full = " ".join(filter(None, (p.heading, rule.text)))
                 candidates.append(
                     Claim(
@@ -412,6 +426,7 @@ def verified_claims(
     *,
     reviewed: frozenset["Passage"] = frozenset(),
     scope: "AuthorizedScope | None" = None,
+    requests: tuple["RequestedMeasure", ...] = (),
 ) -> dict[int, list[Claim]]:
     if (
         not indices
@@ -454,16 +469,16 @@ def verified_claims(
         if len(chosen) != 1:
             return {}
         row = chosen[0]
-        if total := TOTAL.fullmatch(question):
-            result = render_total(row.rates, total[1].upper(), total[2].upper())
+        if total := sum_request(question):
+            result = render_total(row.rates, total)
             if not result:
                 return {}
             rendered, band = result
         else:
-            cells = [r for r in row.rates if r.single_lookup(question)]
+            cells = [r for r in row.rates if rate_answer(r, question)]
             if len(cells) != 1 or cells[0].unit != "VND/người":
                 return {}
-            rendered, band = cells[0].render(), cells[0].band
+            rendered, band = rate_answer(cells[0], question) or "", cells[0].band
         return (
             single(rendered)
             if row.text.startswith(rendered + " ") and row.locator.endswith(", " + band)
@@ -476,7 +491,45 @@ def verified_claims(
         and "hiệu lực" in chosen[0].text.casefold()
     ):
         return single(chosen[0].text)
-    if _CALC.search(folded(question)) or re.search(r"\d\s*[+*/×-]\s*\d", question):
+    if len(chosen) == 1 and not requests and not chosen[0].rates:
+        row = chosen[0]
+        amount = daily_amount(question, row.text)
+        if amount:
+            if (
+                row.evidence.mapping.provision_key
+                or not re.fullmatch(
+                    r"(?:dieu \d+ )?(?:noi dung|dinh muc|phu cap|tro cap|chi phi|ho tro)?",
+                    folded(row.heading),
+                )
+                or status(folded(row.text)) != Status.CURRENT
+            ):
+                return {}
+            if any(daily_amount(question, p.text) not in (None, amount) for p in choices):
+                return {}
+            bound = replace(
+                fact(folded(row.text), Kind.BENEFIT, amount.operand, "vnd"), period=amount.period
+            )
+            m = row.evidence.mapping
+            return {
+                indices[0]: [
+                    Claim(
+                        m.logical_id,
+                        m.version_id,
+                        row.locator,
+                        row.text + " " + amount.formula,
+                        bound,
+                        row.text,
+                        row.text,
+                        (),
+                    )
+                ]
+            }
+    # A total can be a documented measure. It is never permission to
+    # derive a missing denominator or to perform arbitrary arithmetic.
+    if (
+        _CALC.search(folded(question))
+        and not ("tong cong" in folded(question) and schedule(_normalize(question)))
+    ) or re.search(r"\d\s*[+*/×-]\s*\d", question):
         return {}
     parts = []
     # An example/history marker governs the following clause across a comma.
@@ -510,7 +563,7 @@ def verified_claims(
     for q, refs in reversed(parts):
         if (
             joined
-            and re.match(r" (?:lam du|neu) ", q)
+            and (period_modifier(q) or re.match(r" (?:lam du|neu) ", q))
             and not re.search(r"\b(?:thi|bao nhieu|may|bao lau|nao|gi)\b", q)
         ):
             tail, ids = joined.pop()
@@ -526,7 +579,14 @@ def verified_claims(
     if not parts:
         return {}
     used: dict[int, list[Claim]] = {}
+    remaining = list(requests)
     for q, refs in parts:
+        hint = None
+        if remaining:
+            candidate = remaining[0].anchored(q)
+            if candidate:
+                hint = candidate
+                remaining.pop(0)
         values = set()
         covered = False
         for i, p in enumerate(choices):
@@ -549,7 +609,7 @@ def verified_claims(
             elif p.evidence.mapping.provision_key and "hiệu lực" in p.text.casefold():
                 candidates = [_claim(p, p.text)] if p in reviewed and " hieu luc " in q else []
             else:
-                candidates = list(_claims(q, p))
+                candidates = list(_claims(q, p, hint))
             for c in candidates:
                 if not c:
                     continue
@@ -569,7 +629,42 @@ def verified_claims(
                         group.append(c)
         if not covered or len(values) > 1:
             return {}
-    return used if set(used) == set(indices) else {}
+    return used if not remaining and set(used) == set(indices) else {}
+
+
+def independent_claims(
+    questions: tuple[str, ...],
+    choices: list["Passage"],
+    proposal: "SemanticQuery",
+    scope: "AuthorizedScope",
+    reviewed: frozenset["Passage"],
+) -> tuple[dict[int, list[Claim]], int]:
+    """A missing independent answer cannot grant another passage authority."""
+    if not questions or list(map(folded, proposal.parts)) != list(map(folded, questions)):
+        return {}, len(questions)
+    result: dict[int, list[Claim]] = {}
+    absent = 0
+    hints = list(proposal.requests)
+    for question in questions:
+        hint: tuple[RequestedMeasure, ...] = ()
+        if hints and hints[0].anchored(_normalize(question)):
+            hint = (hints.pop(0),)
+        matched = False
+        for i in proposal.indices:
+            # Validate against all aligned choices (including conflicts),
+            # with only this individually proposed reference eligible.
+            proof = verified_claims(
+                question, choices, [i], False, reviewed=reviewed, scope=scope, requests=hint
+            )
+            for claim in proof.get(i, []):
+                if sum(x.ref == i and x.agrees(claim) for x in proposal.claims) == 1:
+                    group = result.setdefault(i, [])
+                    if claim not in group:
+                        group.append(claim)
+                    matched = True
+        if not matched:
+            absent += 1
+    return ({}, len(questions)) if hints else (result, absent)
 
 
 def verified_selection(
