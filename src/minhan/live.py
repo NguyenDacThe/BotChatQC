@@ -1081,7 +1081,7 @@ class Runtime:
         if plan:
             # Recompute with final indices after sorting and budget pruning.
             rebound = compose(question_clean, choices)
-            if not rebound or rebound.formula != plan.formula:
+            if not rebound or rebound.formula != plan.formula or not query.binds(rebound):
                 return decline("INCOMPLETE_CALCULATION")
             plan = rebound
         if scope != await self.scope(repo, token, user, old):

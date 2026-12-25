@@ -6,7 +6,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from minhan.applicability import Status
-from minhan.facts import Claim, Fact, Kind, canonical_operators, requested
+from minhan.facts import Claim, Fact, Kind, fact, normalize, requested
 from minhan.intent import (
     Intent,
     SpeechAct,
@@ -16,7 +16,8 @@ from minhan.intent import (
     policy_question,
     requests,
 )
-from minhan.quantity import Quantity, quantities
+from minhan.quantity import Calculation, Quantity, quantities
+from minhan.tables import sum_request
 from minhan.temporal import Schedule, activity, contains_measure
 
 
@@ -114,7 +115,15 @@ class QueryPart:
         frames = requests(span)
         frame = frames[-1] if frames else None
         words = folded(span)
-        measure = requested(" " + canonical_operators(words) + " ")
+        normalized = normalize(span)
+        measure = requested(normalized)
+        # A per-period monetary sum asks for a total. Neither the
+        # word "lưu" nor a count of days makes it a retention request.
+        if total := sum_request(span):
+            measure = fact(normalized, Kind.BENEFIT, "", "vnd")
+            amounts = tuple(amount for _, amount in total.terms)
+        else:
+            amounts = quantities(span)
         act = frame.act if frame else SpeechAct.ASK
         if act != SpeechAct.EXECUTE:
             if any(label in words for label in ("huong dan", "thu tuc", "quy trinh", "chi cach")):
@@ -128,7 +137,7 @@ class QueryPart:
             frame.action if frame else act.value,
             frame.business_object if frame else " ".join(sorted(measure.subjects)),
             measure,
-            quantities(span),
+            amounts,
         )
 
 
@@ -155,6 +164,17 @@ class QueryPlan:
     @property
     def independent(self) -> tuple[str, ...]:
         return tuple(part.span for part in self.parts) if len(self.parts) > 1 else ()
+
+    def binds(self, calculation: Calculation) -> bool:
+        if self.independent or self.intent != Intent.POLICY:
+            return False
+        supplied = [
+            (o.quantity.count, o.quantity.unit) for o in calculation.operands if o.user_supplied
+        ]
+        requested_amounts = [
+            (q.count, q.unit) for q in self.parts[0].quantities if q.unit in {"ngay", "dem"}
+        ]
+        return supplied == requested_amounts
 
     def permits(self, proposal: SemanticQuery) -> bool:
         # A proposal may abstain. It cannot add an intent, detach a

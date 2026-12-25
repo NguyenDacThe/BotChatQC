@@ -8,7 +8,8 @@ from typing import TYPE_CHECKING
 from minhan.applicability import EffectiveInterval, Rule, Status, requested_status, rules, status
 from minhan.calculation import compose
 from minhan.chat import explicit_sources
-from minhan.facts import Claim, Kind, canonical_operators, clauses, extract, fact, pending
+from minhan.facts import Claim, Kind, clauses, extract, fact, pending
+from minhan.facts import normalize as _normalize
 from minhan.intent import folded, unsafe_content
 from minhan.quantity import Operation
 from minhan.tables import (
@@ -113,42 +114,6 @@ _CALC = re.compile(
 )
 _FAKE = re.compile(r"\[\s*(?:tl[\s-]*\d+|nguồn|citation)", re.I)
 _RANGE = re.compile(r"\b(\d+) (?:den duoi|toi duoi) (\d+)\b")
-
-
-def _normalize(text: str) -> str:
-    text = re.sub(r"\bđề nghị\b", "yêu cầu", text, flags=re.I)
-    text = re.sub(r"\bnhân sự\b", "HR", text, flags=re.I)
-    text = re.sub(r"(?<=\d)\.(?=\d{3}\b)", "", text)
-    # Preserve fractional percentages as a single measure in the matching
-    # copy. Neither the integer nor the fractional part can stand alone.
-    text = re.sub(r"(?<=\d)[,.](?=\d{1,2}\s*(?:%|phần trăm))", " decimal ", text, flags=re.I)
-    # Preserve a time denominator on both questions and evidence before
-    # folding strips the slash. Do not reinterpret currency or date slashes.
-    text = re.sub(
-        r"\b(giờ|gio|tiếng|tieng|phút|phut|lần|lan)\s*/\s*(?=\w)", r"\1 moi ", text, flags=re.I
-    )
-    q = folded(text.replace("%", " phan tram "))
-    for a, b in (
-        ("may tieng(?! (?:anh|viet|phap|trung))", "bao nhieu gio"),
-        (r"((?:\d+|may|bao nhieu|so) )tieng(?! (?:anh|viet|phap|trung))", r"\1gio"),
-        (r"((?:bao nhieu|may) (?:gio|phut|lan)) (ngay|tuan|thang)$", r"\1 moi \2"),
-        ("ti le", "ty le"),
-        ("nguoi lao dong", "nhan vien"),
-        ("nghi benh", "nghi om"),
-        ("ngay lich", "ngay theo lich"),
-        ("bao gom", "gom"),
-        ("quy trinh", "thu tuc"),
-        ("truoc ngay", "truoc khi"),
-        ("nghi giua ngay", "nghi trua"),
-        ("ngay phep", "ngay nghi phep"),
-        ("(?<!nghi )phep nam", "nghi phep nam"),
-        ("dong viet nam", "vnd"),
-        ("(?<!chua )(?<!khong )duoc phe duyet", "da duyet"),
-        ("da phe duyet", "da duyet"),
-        ("truoc luc", "truoc khi"),
-    ):
-        q = re.sub(r"\b" + a + r"\b", b, q)
-    return " " + canonical_operators(q) + " "
 
 
 def _range_matches(query: str, body: str) -> bool:
@@ -444,7 +409,7 @@ def _matches(q: str, p: "Passage", sentence: str) -> bool:
     # Require content-bearing words beyond the requested measure. Unknown
     # subjects cannot be explained by a matching number alone.
     core = re.sub(
-        r"\b(?:xin chao|cho biet|theo|tai minh an|minh an|cong ty|noi bo|quy dinh|quy che|chinh sach|ban cu|phien ban|hien hanh|toi|nguoi|duoc|la|thi|can|phai|cho|tai|khi|neu|co|gi|nao|the nao|may|bao nhieu|bao lau|bao nhanh|theo bang|trong|va|voi|the|sao|nay|cua|o|tu|theo luat|luat|da|bieu|nhung|bao gio)\b",
+        r"\b(?:xin chao|cho biet|theo|tai minh an|minh an|cong ty|noi bo|quy dinh|quy che|chinh sach|ban cu|phien ban|hien hanh|toi|caller|nguoi|duoc|la|thi|can|phai|cho|tai|khi|neu|co|gi|nao|the nao|may|bao nhieu|bao lau|bao nhanh|theo bang|trong|va|voi|the|sao|nay|cua|o|tu|theo luat|luat|da|bieu|nhung|bao gio)\b",
         " ",
         q,
     )

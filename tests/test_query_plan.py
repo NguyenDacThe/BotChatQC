@@ -113,3 +113,17 @@ def test_invalid_or_unresolved_validity_is_not_a_grant() -> None:
         p = example(f"Nhân viên được nghỉ ốm 7 ngày. Quyền lợi này áp dụng {interval}.")
         scope = AuthorizedScope(USER, 1, date(2026, 12, 25), (p.evidence.mapping,))
         assert not verified_claims(DAYS, [p], [0], False, scope=scope)
+
+
+def test_plan_binds_whole_questions_and_distinguishes_measure_roles() -> None:
+    for other in ("Hồ sơ công tác gồm những gì?", "Hồ sơ công tác cần giấy tờ gì?"):
+        q = DAYS + " " + other
+        assert QueryPlan.parse(q).independent == (DAYS, other)
+        assert not QueryPlan.parse("Nếu thiếu giấy tờ thì " + q).independent
+    (total,) = QueryPlan.parse("Tổng trần lưu trú 12 đêm và ăn 2 ngày cho T7 vùng B?").parts
+    assert total.measure.kind == "benefit" and total.measure.unit == "vnd"
+    assert [(q.count, q.unit) for q in total.quantities] == [(12, "dem"), (2, "ngay")]
+    (part,) = QueryPlan.parse(
+        "Tôi đã làm đủ năm, có 3 năm thâm niên được bao nhiêu ngày phép?"
+    ).parts
+    assert part.measure.kind == "leave" and part.measure.comparator == "exact"

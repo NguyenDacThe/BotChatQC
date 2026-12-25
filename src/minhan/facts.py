@@ -180,6 +180,45 @@ def comparator(text: str) -> str:
     return "range" if lower and upper else "minimum" if lower else "maximum" if upper else "exact"
 
 
+def normalize(text: str) -> str:
+    # Tag the first-person pronoun before loss of tone ("tôi đã" vs
+    # "tối đa"). Only the matching copy uses this role token.
+    text = re.sub(r"\btôi\b", "caller", text, flags=re.I)
+    text = re.sub(r"\bđề nghị\b", "yêu cầu", text, flags=re.I)
+    text = re.sub(r"\bnhân sự\b", "HR", text, flags=re.I)
+    text = re.sub(r"(?<=\d)\.(?=\d{3}\b)", "", text)
+    # Preserve fractional percentages as a single measure in the matching
+    # copy. Neither the integer nor the fractional part can stand alone.
+    text = re.sub(r"(?<=\d)[,.](?=\d{1,2}\s*(?:%|phần trăm))", " decimal ", text, flags=re.I)
+    # Preserve a time denominator on both questions and evidence before
+    # folding strips the slash. Do not reinterpret currency or date slashes.
+    text = re.sub(
+        r"\b(giờ|gio|tiếng|tieng|phút|phut|lần|lan)\s*/\s*(?=\w)", r"\1 moi ", text, flags=re.I
+    )
+    q = folded(text.replace("%", " phan tram "))
+    for a, b in (
+        ("may tieng(?! (?:anh|viet|phap|trung))", "bao nhieu gio"),
+        (r"((?:\d+|may|bao nhieu|so) )tieng(?! (?:anh|viet|phap|trung))", r"\1gio"),
+        (r"((?:bao nhieu|may) (?:gio|phut|lan)) (ngay|tuan|thang)$", r"\1 moi \2"),
+        ("ti le", "ty le"),
+        ("nguoi lao dong", "nhan vien"),
+        ("nghi benh", "nghi om"),
+        ("ngay lich", "ngay theo lich"),
+        ("bao gom", "gom"),
+        ("quy trinh", "thu tuc"),
+        ("truoc ngay", "truoc khi"),
+        ("nghi giua ngay", "nghi trua"),
+        ("ngay phep", "ngay nghi phep"),
+        ("(?<!nghi )phep nam", "nghi phep nam"),
+        ("dong viet nam", "vnd"),
+        ("(?<!chua )(?<!khong )duoc phe duyet", "da duyet"),
+        ("da phe duyet", "da duyet"),
+        ("truoc luc", "truoc khi"),
+    ):
+        q = re.sub(r"\b" + a + r"\b", b, q)
+    return " " + canonical_operators(q) + " "
+
+
 def fact(text: str, kind: Kind, value: str, unit: str) -> Fact:
     exception = _EXCEPTION.search(text)
     return Fact(

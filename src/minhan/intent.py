@@ -398,7 +398,11 @@ def _asks(text: str) -> bool:
         or _EXPLAIN.search(q)
         or re.search(r"\b(?:gom gi|may tieng|thu may|ngay nao|duoc khong|la sao|can nop gi)\b", q)
         or "?" in text
-        and _INQUIRY.search(q)
+        and (
+            _INQUIRY.search(q)
+            or len(q.split()) >= 3
+            and bool({"gi", "nao", "may", "ai"}.intersection(q.split()))
+        )
     )
 
 
