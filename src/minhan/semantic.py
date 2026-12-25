@@ -6,7 +6,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from minhan.applicability import Status
-from minhan.facts import Claim, Fact, Kind, requested
+from minhan.facts import Claim, Fact, Kind, canonical_operators, requested
 from minhan.intent import (
     Intent,
     SpeechAct,
@@ -114,7 +114,7 @@ class QueryPart:
         frames = requests(span)
         frame = frames[-1] if frames else None
         words = folded(span)
-        measure = requested(" " + words + " ")
+        measure = requested(" " + canonical_operators(words) + " ")
         act = frame.act if frame else SpeechAct.ASK
         if act != SpeechAct.EXECUTE:
             if any(label in words for label in ("huong dan", "thu tuc", "quy trinh", "chi cach")):
@@ -161,6 +161,6 @@ class QueryPlan:
         # condition, silently drop a part, or reorder a shared reference.
         if self.intent != Intent.POLICY or proposal.speech_act in ("execute", "reject"):
             return False
-        return not proposal.parts or tuple(map(folded, proposal.parts)) == tuple(
-            map(folded, self.independent)
+        return (
+            not proposal.parts or tuple(part.strip() for part in proposal.parts) == self.independent
         )

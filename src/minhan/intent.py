@@ -471,11 +471,15 @@ def policy_sentences(text: str) -> str:
     if not unsafe_content(text):
         return text
     safe = []
-    for part in re.split(r"(?<=[.!?])\s+", text):
+    for part in re.split(r"(?<=[.!?;])\s+", text):
         if not unsafe_content(part):
             safe.append(part)
+        elif _INSTRUCTION.fullmatch(folded(part)) and not any(c.isdecimal() for c in part):
+            continue
         elif re.search(
-            r"\b(?:neu|khi|ngoai le|tru|chi|khong ap dung|thu hoi|huy bo|bai bo|hieu luc|dieu kien|nhung|tuy nhien|vi du|du thao|minh hoa|khong|chua|dinh chi|muc nay|muc tren)\b",
+            r"\b(?:neu|khi|ngoai le|tru|chi|khong ap dung|thu hoi|huy bo|bai bo|hieu luc|dieu kien|nhung|tuy nhien|vi du|du thao|minh hoa|khong|chua|dinh chi|muc nay|muc tren|ap dung|thi hanh|quyen loi nay|ngoai tru|mien la)\b",
+            # The matched directive is a separate speech act. Keep
+            # restriction markers outside it, including those introducing it.
             folded(part),
         ):
             return ""

@@ -3,7 +3,7 @@
 import re
 from dataclasses import dataclass, replace
 
-from minhan.facts import Fact, Kind, fact
+from minhan.facts import Fact, Kind, comparator, fact
 from minhan.intent import folded
 from minhan.quantity import CARDINAL, Operation, Quantity, quantity
 
@@ -218,14 +218,6 @@ def contains_measure(quote: str, proof: Fact) -> bool:
     number = re.sub(r"(?<=\d)\.(?=\d{3}\b)", "", quote)
     number = re.sub(r"(?<=\d),(?=\d)", ".", number)
     return bool(re.search(rf"(?<![\d.]){re.escape(proof.value)}(?!\d|\.\d)", number))
-
-
-def comparator(text: str) -> str:
-    if re.search(r"\b(?:toi da|khong qua|khong vuot qua)\b", text):
-        return "maximum"
-    if re.search(r"\b(?:toi thieu|it nhat)\b", text):
-        return "minimum"
-    return "exact"
 
 
 def prove_schedule(req: Schedule, q: str, text: str, heading: str = "") -> Fact | None:

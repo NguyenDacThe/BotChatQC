@@ -5,7 +5,7 @@ from dataclasses import dataclass, replace
 from enum import StrEnum
 from uuid import UUID
 
-from minhan.applicability import Status, governing_predicates
+from minhan.applicability import EffectiveInterval, Status, governing_predicates
 from minhan.intent import folded
 from minhan.tables import seniority_band
 
@@ -143,6 +143,43 @@ class Fact:
     conditional: bool = False
 
 
+# Consume a complete operator before looking for organizations or
+# negation. The raw question and witness are never rewritten.
+_OPERATORS = {
+    ("it", "nhat"): "toi thieu",
+    ("khong", "duoi"): "toi thieu",
+    ("khong", "it", "hon"): "toi thieu",
+    ("toi", "thieu"): "toi thieu",
+    ("khong", "qua"): "toi da",
+    ("khong", "vuot", "qua"): "toi da",
+    ("khong", "hon"): "toi da",
+    ("toi", "da"): "toi da",
+}
+
+
+def canonical_operators(text: str) -> str:
+    words = text.split()
+    out = []
+    i = 0
+    while i < len(words):
+        for size in (3, 2):
+            if i + size <= len(words) and (op := _OPERATORS.get(tuple(words[i : i + size]))):
+                out.append(op)
+                i += size
+                break
+        else:
+            out.append(words[i])
+            i += 1
+    return " ".join(out)
+
+
+def comparator(text: str) -> str:
+    canonical = " " + canonical_operators(text) + " "
+    lower = " toi thieu " in canonical
+    upper = " toi da " in canonical
+    return "range" if lower and upper else "minimum" if lower else "maximum" if upper else "exact"
+
+
 def fact(text: str, kind: Kind, value: str, unit: str) -> Fact:
     exception = _EXCEPTION.search(text)
     return Fact(
@@ -153,6 +190,7 @@ def fact(text: str, kind: Kind, value: str, unit: str) -> Fact:
         frozenset(_QUALIFIERS.findall(text)),
         exception[0] if exception else "",
         bool(_NEGATIVE.search(text)),
+        comparator=comparator(text),
     )
 
 
@@ -162,6 +200,8 @@ def requested(q: str) -> Fact:
         q,
     )
     kind = _kind(q)
+    if kind == Kind.LENGTH:
+        return fact(q, kind, "", "ky tu")
     if kind in (Kind.LEAVE, Kind.FEE, Kind.LIMIT, Kind.BENEFIT, Kind.RATE, *_TIMED):
         exact = re.search(_DURATION if kind in (Kind.LEAVE, *_TIMED) else _MONEY, q)
         if exact and not re.search(r"\b(?:bao nhieu|may|bao lau|so ngay)\b", q):
@@ -180,6 +220,7 @@ class Claim:
     predicate_span: str
     qualifiers: tuple[str, ...]
     rule: int = 0
+    effective: EffectiveInterval = EffectiveInterval()
 
 
 def clauses(text: str) -> list[str]:
@@ -543,11 +584,9 @@ def extract(q: str, body: str, table: bool) -> Fact | None:
         return context if _policy(q, body, table) else None
     if not match or len(re.findall(measure, clause)) != 1:
         return None
-    if req.value and (
-        req.value != match["value"]
-        or set(re.findall(r"\b(?:toi da|toi thieu|khong qua|it nhat)\b", clause))
-        != set(re.findall(r"\b(?:toi da|toi thieu|khong qua|it nhat)\b", q))
-    ):
+    if req.value and (req.value != match["value"] or req.comparator != context.comparator):
+        return None
+    if req.comparator != "exact" and req.comparator != context.comparator:
         return None
     unit = match["unit"]
     if req.unit and not (unit == req.unit or req.unit == "ngay" and unit.startswith("ngay ")):

@@ -222,12 +222,12 @@ def rate_conditions(
         for sentence in re.split(r"(?<=[.!?])\s+", article):
             tokens = " " + folded(sentence) + " "
             if any(f" {label} " in tokens for label in labels) and re.search(
-                r"\b(?:dieu kien|khong ap dung|tru khi|thuc chi|toi da|chi ap dung|ngoai le|tran|chi tra|duoc duyet)\b",
+                r"\b(?:dieu kien|ap dung|hieu luc|tru khi|thuc chi|toi da|ngoai le|tran|chi tra|duoc duyet)\b",
                 tokens,
             ):
                 relevant.append(sentence)
             elif relevant and re.match(
-                r"(?:ngoai le|tru khi|khong ap dung|chi ap dung|tuy nhien|muc nay|muc tren)\b",
+                r"(?:ngoai le|tru khi|khong ap dung|chi ap dung|tuy nhien|muc nay|muc tren|ap dung|co hieu luc|quyen loi nay)\b",
                 tokens.strip(),
             ):
                 relevant.append(sentence)
@@ -337,7 +337,9 @@ def options(evidence: Evidence, lines: list[str]) -> list[Passage]:
                 context = (
                     body
                     if re.search(
-                        r"\b(?:áp dụng|điều kiện|ngoại lệ|chỉ dành cho|trừ khi)\b", body, re.I
+                        r"\b(?:áp dụng|hiệu lực|điều kiện|ngoại lệ|chỉ dành cho|trừ khi)\b",
+                        body,
+                        re.I,
                     )
                     else ""
                 )
@@ -401,6 +403,7 @@ async def choose(s: Settings, question: str, choices: list[Passage]) -> Semantic
         "Phân biệt hiệu lực mệnh đề với phiên bản tài liệu. Giả định, ví dụ, quy định hết hiệu lực không cấp quyền hiện hành. "
         "quote trích nguyên văn ngắn chứa bằng chứng. Dùng value, unit, period không dấu chữ thường "
         "(8, gio, ngay hoặc 08:00–16:00, clock hoặc thu hai–thu sau, weekday). "
+        "Đối chiếu toán tử, chủ thể và điều kiện của từng ý với mệnh đề tương ứng. "
         "Không tính toán. Với yêu cầu tính tổng, chỉ đề xuất định mức gốc, không lấy số lượng của người hỏi làm định mức. "
         "Trường đo lường không có để chuỗi rỗng."
     )

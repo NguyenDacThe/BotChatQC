@@ -207,10 +207,99 @@ def requested_status(q: str) -> Status:
     return Status.CURRENT
 
 
+_DATE = re.compile(r"(?<![\d/.-])(\d{1,4})([./-])(\d{1,2})\2(\d{1,4})(?!\d|[./-]\d)")
+_EFFECT = re.compile(r"\b(?:ap dung|hieu luc|thi hanh|co gia tri)\b")
+
+
+@dataclass(frozen=True)
+class EffectiveInterval:
+    """Closed local bounds, intersected with the already selected version."""
+
+    start: date | None = None
+    end: date | None = None
+    known: bool = True
+
+    def covers(self, day: date | None) -> bool:
+        if not self.known:
+            return False
+        if self.start is None and self.end is None:
+            return True
+        return (
+            day is not None
+            and (not self.start or day >= self.start)
+            and (not self.end or day <= self.end)
+        )
+
+    def intersect(self, other: "EffectiveInterval") -> "EffectiveInterval":
+        starts = [x for x in (self.start, other.start) if x]
+        ends = [x for x in (self.end, other.end) if x]
+        return EffectiveInterval(
+            max(starts, default=None), min(ends, default=None), self.known and other.known
+        )
+
+    @classmethod
+    def parse(cls, text: str) -> "EffectiveInterval":
+        result = cls()
+        unknown = cls(known=False)
+        for sentence in _BREAK.split(text):
+            # Only a predicate about this rule governs validity. Filing
+            # deadlines and the dates of unrelated events are not bounds.
+            tokens = folded(_DATE.sub(" datevalue ", sentence))
+            effects = list(_EFFECT.finditer(tokens))
+            if not effects:
+                continue
+            dates = iter(_DATE.finditer(sentence))
+            words = tokens.split()
+            for index, word in enumerate(words):
+                if word != "datevalue":
+                    continue
+                match = next(dates, None)
+                if not match:
+                    return unknown
+                left = " ".join(words[:index])
+                if not _EFFECT.search(left):
+                    return unknown
+                try:
+                    first, month, last = match[1], match[3], match[4]
+                    if len(first) == 4 and len(last) <= 2:
+                        first, last = last, first
+                    if len(first) > 2 or len(last) != 4:
+                        return unknown
+                    cut = date(int(last), int(month), int(first))
+                except ValueError:
+                    return unknown
+                prefix = words[:index]
+                if prefix and prefix[-1] == "ngay":
+                    prefix.pop()
+                if prefix and prefix[-1] == "het":
+                    prefix.pop()
+                operator = prefix[-1] if prefix else ""
+                if operator in ("den", "toi"):
+                    bound = cls(end=cut)
+                elif operator == "tu":
+                    bound = cls(start=cut)
+                else:
+                    return unknown
+                result = result.intersect(bound)
+            for effect in effects:
+                tail = tokens[effect.end() :].strip().split()
+                if (
+                    tail
+                    and tail[0] in {"tu", "den", "toi", "ke", "truoc", "sau", "het"}
+                    and "datevalue" not in tail[:5]
+                ):
+                    return unknown
+        return result
+
+
 @dataclass(frozen=True)
 class Rule:
     text: str
     status: Status
+
+    @property
+    def effective(self) -> EffectiveInterval:
+        return EffectiveInterval.parse(self.text)
 
     def supports(self, span: str, *, grant: bool, day: date | None) -> bool:
         """A typed predicate and all governing clauses must belong to this rule."""
@@ -239,16 +328,7 @@ class Rule:
         for part in re.split(r"[,;]|\b(?:nhưng|nhung|tuy nhiên|tuy nhien)\b", self.text):
             if not _governs(folded(part)):
                 return False
-        for boundary in re.finditer(
-            r"(?:hiệu lực|áp dụng) (từ|đến)(?: ngày)? (\d{1,2})/(\d{1,2})/(\d{4})", self.text, re.I
-        ):
-            try:
-                cut = date(int(boundary[4]), int(boundary[3]), int(boundary[2]))
-            except ValueError:
-                return False
-            if not day or (day < cut if boundary[1].casefold() == "từ" else day > cut):
-                return False
-        return True
+        return self.effective.covers(day)
 
 
 def rules(heading: str, text: str) -> list[Rule]:

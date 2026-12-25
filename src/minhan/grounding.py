@@ -5,10 +5,10 @@ from dataclasses import replace
 from datetime import date
 from typing import TYPE_CHECKING
 
-from minhan.applicability import Rule, Status, requested_status, rules, status
+from minhan.applicability import EffectiveInterval, Rule, Status, requested_status, rules, status
 from minhan.calculation import compose
 from minhan.chat import explicit_sources
-from minhan.facts import Claim, Kind, clauses, extract, fact, pending
+from minhan.facts import Claim, Kind, canonical_operators, clauses, extract, fact, pending
 from minhan.intent import folded, unsafe_content
 from minhan.quantity import Operation
 from minhan.tables import (
@@ -90,7 +90,6 @@ _CONCEPTS = (
     "chua du",
     "khong du",
     "duoi",
-    "it nhat",
     "toi da",
     "toi thieu",
     "truoc khi",
@@ -149,7 +148,7 @@ def _normalize(text: str) -> str:
         ("truoc luc", "truoc khi"),
     ):
         q = re.sub(r"\b" + a + r"\b", b, q)
-    return " " + q + " "
+    return " " + canonical_operators(q) + " "
 
 
 def _range_matches(query: str, body: str) -> bool:
@@ -265,7 +264,17 @@ def _claim(p: "Passage", text: str, q: str = "") -> Claim | None:
     qualifiers = tuple(
         v.strip() for v in (heading, before, inline[0] if inline else "", after) if v.strip()
     )
-    return Claim(m.logical_id, m.version_id, p.locator, rendered, bound, unit, text, qualifiers)
+    return Claim(
+        m.logical_id,
+        m.version_id,
+        p.locator,
+        rendered,
+        bound,
+        unit,
+        text,
+        qualifiers,
+        effective=EffectiveInterval.parse(heading).intersect(EffectiveInterval.parse(unit)),
+    )
 
 
 def _claims(
@@ -340,7 +349,10 @@ def _claims(
                 continue
             if not rule.supports(c.predicate_span, grant=grant, day=day):
                 continue
-            conditional = bool(
+            interval = EffectiveInterval.parse(p.heading).intersect(rule.effective)
+            if rule.status == Status.CURRENT and not interval.covers(day):
+                continue
+            conditional = interval != EffectiveInterval() or bool(
                 re.search(
                     r"\b(?:neu|chi ap dung|dieu kien|tru khi|ngoai le|phai co|ap dung cho|voi dieu kien|mien la)\b",
                     folded(c.text),
@@ -350,6 +362,7 @@ def _claims(
                 replace(
                     c,
                     rule=ordinal,
+                    effective=interval,
                     source_unit=p.text,
                     evidence=replace(c.evidence, status=rule.status, conditional=conditional),
                 )
@@ -553,6 +566,7 @@ def verified_claims(
         if amount:
             if (
                 row.evidence.mapping.provision_key
+                or not operational(row, scope)
                 or not simple_heading(row.heading)
                 or status(folded(row.text)) != Status.CURRENT
             ):
