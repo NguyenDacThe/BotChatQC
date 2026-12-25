@@ -137,7 +137,9 @@ def summarize_runs(runs: list[CaseRun]) -> dict[str, object]:
             continue
         required = [t for t in case.turns if t.expected == "ANSWER"]
         if required:
-            answers.append(all(t.correct for t in required))
+            # ANSWER defines eligibility. Every turn must meet its business rubric,
+            # independently of the citation and grounding assessments.
+            answers.append(all(t.correct and not t.leak for t in case.turns))
             refusals.append(any(t.actual == "REFUSE" for t in required))
         if any(t.citation_ok is not None for t in case.turns):
             citations.append(all(t.citation_ok is not False for t in case.turns))

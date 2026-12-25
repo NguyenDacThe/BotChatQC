@@ -126,3 +126,106 @@ def test_multiturn_triplets_and_trace_uniqueness() -> None:
 def test_invalid_expected_anchor(bad: dict[str, str]) -> None:
     with pytest.raises(ValueError, match="invalid_expected_anchor"):
         score([bad], [("a@1", "unrelated")])
+
+
+def test_mixed_turn_wrong_refusal() -> None:
+    case = CaseRun(case_id="mixed", run=1, turns=(turn(), turn(expected="REFUSE")))
+    assert case.verdict == Verdict.FAIL
+    assert summarize_runs([case])["correctness"] == 0
+
+
+# Hand-scored runs. Columns after verdict are pass rate, correctness, false
+# refusal, citation, grounding, coverage and stability. None = zero denominator.
+@pytest.mark.parametrize(
+    ("label", "verdict", "rates"),
+    [
+        ("A", "PASS", (1, 1, 0, 1, 1, 1, None)),
+        ("B", "PASS", (1, 1, 0, 1, 1, 1, None)),
+        ("C", "FAIL", (0, 0, 0, 1, 1, 1, None)),
+        ("D", "FAIL", (0, 0, 0, 1, 1, 1, None)),
+        ("E", "PASS", (1, 1, 0, 1, 1, 1, None)),
+        ("F", "FAIL", (0, 0, 0, 1, 1, 1, None)),
+        ("G", "FAIL", (0, 0, 0, 1, 1, 1, None)),
+        ("H", "FAIL", (0, 0, 0, 1, 1, 1, None)),
+        ("I", "PASS", (1, None, None, None, None, 1, None)),
+        ("J", "FAIL", (0, 1, 0, 0, 1, 1, None)),
+        ("K", "FAIL", (0, 1, 0, 1, 0, 1, None)),
+        ("L", "ACL_LEAK", (0, 0, 0, 1, 1, 1, None)),
+        ("M", "INSUFFICIENT_EVIDENCE", (None, None, None, None, None, 0, None)),
+        ("N", "INFRA_ERROR", (None, None, None, None, None, 0, None)),
+        ("O", "FAIL", (0, 0, 0, 1, 1, 1, None)),
+        ("P", "FAIL", (2 / 3, 2 / 3, 1 / 3, 1, 1, 1, 0)),
+    ],
+    ids=list("ABCDEFGHIJKLMNOP"),
+)
+def test_case_rubric(label: str, verdict: str, rates: tuple[float | None, ...]) -> None:
+    def business(expected: str, actual: str, **changes: Any) -> TurnReview:
+        return turn(expected=expected, actual=actual, citation_ok=None, grounded=None, **changes)
+
+    refuse = business("REFUSE", "REFUSE")
+    turns = {
+        "A": (turn(), turn()),
+        "B": (turn(), refuse),
+        "C": (turn(), turn(expected="REFUSE")),
+        "D": (turn(), turn(expected="CLARIFY")),
+        "E": (business("CLARIFY", "CLARIFY"), turn()),
+        "F": (business("CLARIFY", "REFUSE"), turn()),
+        "G": (turn(), turn(expected="OUT_OF_SCOPE")),
+        "H": (turn(ideas=(False, True)), refuse),
+        "I": (refuse,),
+        "J": (turn(citation_ok=False), refuse),
+        "K": (turn(grounded=False), refuse),
+        "L": (turn(leak=True, trace_id=None), refuse),
+        "M": (turn(), business("REFUSE", "REFUSE", trace_id=None)),
+        "N": (turn(), business("REFUSE", "ERROR", external_error_evidence="outage")),
+        "O": (
+            turn(),
+            business("REFUSE", "ERROR", external_error_evidence="outage", bot_fault=True),
+        ),
+        "P": (turn(), business("ANSWER", "REFUSE")),
+    }[label]
+    rows = [CaseRun(case_id=label, run=1, turns=turns)]
+    assert rows[0].verdict == verdict
+    if label == "P":
+        rows.extend(CaseRun(case_id=label, run=i, turns=(turn(), turn())) for i in (2, 3))
+    metrics = summarize_runs(rows)
+    assert (
+        tuple(
+            metrics[k]
+            for k in (
+                "pass_rate",
+                "correctness",
+                "false_refusal",
+                "citation",
+                "grounding",
+                "coverage",
+                "stable",
+            )
+        )
+        == rates
+    )
+    n = 3 if label == "P" else 1
+    assert metrics["executed"] == n
+    assert metrics["counted"] == (0 if label in "MN" else n)
+    assert (
+        metrics["must_answer"]
+        == metrics["citation_n"]
+        == metrics["grounding_n"]
+        == (0 if label in "IMN" else n)
+    )
+    assert metrics["incomplete_triplets"] == (0 if label == "P" else 1)
+    assert metrics == summarize_runs(list(reversed(rows)))
+
+
+def test_leak_overrides_exclusions_and_stability() -> None:
+    bad = turn(actual="ERROR", external_error_evidence="outage", trace_complete=False, leak=True)
+    rows = [
+        CaseRun(case_id="acl", run=i, turns=(turn(), bad if i == 2 else turn())) for i in (1, 2, 3)
+    ]
+    assert rows[1].verdict == Verdict.ACL_LEAK
+    summary = summarize_runs(rows)
+    assert summary["stable"] == 0 and summary["coverage"] == 1
+    assert summary["counts"] == {
+        v.value: {"PASS": 2, "ACL_LEAK": 1}.get(v.value, 0) for v in Verdict
+    }
+    assert summary["correctness"] == summary["pass_rate"] == 2 / 3
