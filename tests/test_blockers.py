@@ -425,6 +425,11 @@ async def test_authorized_zone_and_total(monkeypatch: pytest.MonkeyPatch) -> Non
         and reply.citations[0].locator == TITLE + ", T1–T3"
     )
     assert "v1.0]" in reply.answer and "vùng B" in reply.answer
+    # The legacy test originally refused this spelling. SRS 1.0 POL-04 / OQ-05
+    # accepts explicit user quantities independently of their notation.
+    spelled = await runtime.answer(repo, "token", USER, q.replace("một đêm", "ba đêm"), uuid4())
+    assert spelled.status == "answered" and "180 × 3 + 80 = 620 VND/người" in spelled.answer
+    assert spelled.citations[0].version_id == m.version_id
     ambiguous = "Trần lưu trú T3 mỗi đêm?"
     response = await runtime.answer(repo, "token", USER, ambiguous, uuid4())
     assert (
@@ -434,7 +439,7 @@ async def test_authorized_zone_and_total(monkeypatch: pytest.MonkeyPatch) -> Non
     assert not response.citations and not response.ranked_chunks
     for invalid in (
         q.replace("T3", "T8"),
-        q.replace("một đêm", "ba đêm"),
+        q.replace("một đêm", "ba đêm rưỡi"),
         q.replace("vùng B", "vùng C"),
     ):
         assert (await runtime.answer(repo, "token", USER, invalid, uuid4())).status == "refused"

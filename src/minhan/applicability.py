@@ -281,13 +281,18 @@ class EffectiveInterval:
                 else:
                     return unknown
                 result = result.intersect(bound)
-            for effect in effects:
-                tail = tokens[effect.end() :].strip().split()
-                if (
-                    tail
-                    and tail[0] in {"tu", "den", "toi", "ke", "truoc", "sau", "het"}
-                    and "datevalue" not in tail[:5]
+            # A syntactically present but unresolved bound cannot be
+            # discarded just because another bound parsed successfully.
+            tail = tokens[effects[0].end() :].split()
+            for index, word in enumerate(tail):
+                rest = tail[index + 1 :]
+                if word not in {"tu", "den", "toi", "ke", "truoc", "sau", "het"}:
+                    continue
+                if index and (
+                    not rest or rest[0] not in {"ngay", "thang", "nam", "quy", "het", "datevalue"}
                 ):
+                    continue
+                if not rest or "datevalue" not in rest[:3]:
                     return unknown
         return result
 

@@ -330,6 +330,7 @@ def prove_schedule(req: Schedule, q: str, text: str, heading: str = "") -> Fact 
 # antecedent ("HR ... trước 3 ngày") cannot supply the action's deadline.
 _DEADLINE = re.compile(
     r"(?:(?P<actor>hr|it|finance|don vi chu tri|nhan su|nhan vien) )?"
+    r"(?P<modal>phai |can )?"
     r"(?P<action>to chuc|chuan bi|thuc hien|danh gia|bao cao|kiem tra|doi chieu|kiem ke|ban giao|hoan thanh|cap nhat|phe duyet) "
     r"(?P<object>[a-z]+(?: [a-z]+){0,5}?) (?P<relation>trong|sau|truoc) "
     r"(?:bao nhieu (?P<unit>ngay lam viec|ngay|gio|phut|tuan|thang)|may (?P<short>ngay lam viec|ngay|gio|phut|tuan|thang)|bao lau)"
@@ -357,6 +358,8 @@ def deadline(q: str, text: str) -> Fact | None:
             continue
         match = after.search(clause) or before.search(clause)
         if not match:
+            continue
+        if req["modal"] and not clause[: match.start()].endswith(("phai ", "can ")):
             continue
         if match.start() and actor:
             prefix = clause[: match.start()].strip()

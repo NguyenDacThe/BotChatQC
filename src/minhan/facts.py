@@ -413,7 +413,7 @@ def extract(q: str, body: str, table: bool) -> Fact | None:
             # Percentage cap in a request article, independently anchored
             # to the advance by the body of the same provision.
             match = re.search(
-                rf"\bso tien yeu cau (?:thong thuong )?khong vuot qua {_MONEY} du toan\b", clause
+                rf"\bso tien yeu cau (?:thong thuong )?toi da {_MONEY} du toan\b", clause
             )
         elif _RATE.findall(clause) == expected:
             match = re.search(
@@ -456,11 +456,11 @@ def extract(q: str, body: str, table: bool) -> Fact | None:
         ):
             match = re.search(rf"\b(?:can du|trong|thoi han la) {_DURATION}", clause)
         elif " ra soat " in q:
-            match = re.search(rf"\bra soat (?:it nhat )?(?:moi )?{_DURATION}", clause)
+            match = re.search(rf"\bra soat (?:toi thieu )?(?:moi )?{_DURATION}", clause)
         elif " lap bao cao " in q and " lap bao cao " in clause:
             match = re.search(rf"\btrong {_DURATION}", clause)
         elif " chuan bi " in q and " chuan bi " in clause:
-            match = re.search(rf"\bit nhat {_DURATION} truoc\b", clause)
+            match = re.search(rf"\btoi thieu {_DURATION} truoc\b", clause)
     elif kind == Kind.LEAVE:
         if table:
             band = seniority_band(body)
@@ -470,7 +470,7 @@ def extract(q: str, body: str, table: bool) -> Fact | None:
                 or len(years) != 1
                 or not band.contains(int(years[0]))
                 or re.search(r"\bnghi (?!phep)\w+", q)
-                or re.search(r"\b(?:duoi|tren|tu|hon|gan|toi da|it nhat) \d+ nam\b", q)
+                or re.search(r"\b(?:duoi|tren|tu|hon|gan|toi da|toi thieu) \d+ nam\b", q)
             ):
                 return None
             return fact(body, kind, band.days, "ngay")
@@ -496,7 +496,7 @@ def extract(q: str, body: str, table: bool) -> Fact | None:
             ):
                 return None
             match = re.search(
-                rf"\b(?:trong|cham nhat|truoc|sau|toi da|it nhat|thoi han la|thoi han (?:nop|gui) (?:ho so|bao cao|don) la) {_DURATION}",
+                rf"\b(?:trong|cham nhat|truoc|sau|toi da|toi thieu|thoi han la|thoi han (?:nop|gui) (?:ho so|bao cao|don) la) {_DURATION}",
                 clause,
             )
     elif kind in (Kind.FEE, Kind.LIMIT, Kind.BENEFIT):
