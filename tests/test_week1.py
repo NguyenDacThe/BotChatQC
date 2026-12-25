@@ -330,6 +330,7 @@ async def test_publish_chat_revoke_withdraw(
             update=dict(
                 live_enabled=True,
                 llm_api_key=SecretStr("fixture"),
+                llm_model="selector-fixture",
                 llm_base_url="https://api.openai.com/v1",
                 ragflow_api_key=SecretStr("fixture"),
                 approved_kb_sha256=release.fingerprint,
@@ -527,6 +528,7 @@ async def test_publish_chat_revoke_withdraw(
                 assert trace.metadata["kb_version"] == release.fingerprint
                 assert trace.metadata["acl_version"] == release.acl
                 assert trace.metadata["model_usage"] == "OBSERVED"
+                assert trace.metadata["model_ref"] == digest("selector-fixture")
                 assert trace.metadata["input_tokens"] == 13 and trace.metadata["output_tokens"] == 4
                 assert trace.metadata["cost"] == "UNKNOWN"
                 assert {
@@ -568,6 +570,9 @@ async def test_publish_chat_revoke_withdraw(
             revoke = True
             r = await c.post("/api/v1/chat", json=body)
             assert r.status_code == 503 and "2 ngày" not in r.text
+            denied = observed[-1].metadata
+            assert denied["prompt_scope_checked"] is True and denied["acl"] == "DENIED"
+            assert not {"scope_refs", "prompt_refs", "claim_types", "missing_parts"} & denied.keys()
         async with engine.begin() as conn:
             assert len(observed) == 8 + 3 + len(actions) + len(binding_cases)
             assert "private canary" not in str([t.payload() for t in observed])

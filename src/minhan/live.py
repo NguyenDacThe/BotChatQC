@@ -448,6 +448,7 @@ async def choose(s: Settings, question: str, choices: list[Passage]) -> Semantic
         if turn := CURRENT.get():
             turn.metadata["model_usage"] = "UNKNOWN"
             turn.metadata["llm_operation"] = "SELECT_PASSAGES"
+            turn.metadata["model_ref"] = digest(s.llm_model) if s.llm_model else "UNKNOWN"
             turn.metadata["prompt_refs"] = [turn.evidence(p.evidence, p.locator) for p in choices]
         async with client.stream(
             "POST",
@@ -1049,6 +1050,10 @@ class Runtime:
         if scope != await self.scope(repo, token, user, old):
             raise ServiceError(ErrorCode.STALE_SCOPE)
         mark("calculation_or_lookup" if direct else "generation")
+        if any(p.evidence.mapping not in search.mappings for p in choices):
+            raise ServiceError(ErrorCode.STALE_SCOPE)
+        if turn and not direct:
+            turn.metadata["prompt_scope_checked"] = True
         proposal = None if direct else await choose(self.settings, question, choices)
         indices = [0] if proposal is None else proposal.indices
         mark("verification")
