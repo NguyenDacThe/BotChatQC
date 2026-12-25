@@ -205,6 +205,18 @@ async def test_publish_chat_revoke_withdraw(
         content = " ".join(lines)
         binding_cases = [
             (
+                "Nhân viên làm việc bao nhiêu giờ mỗi tuần?",
+                "Thời gian làm việc là 6 giờ/ngày, 30 giờ/tuần.",
+                "30 giờ/tuần",
+            ),
+            ("Giờ nghỉ trưa là mấy giờ?", "Nghỉ giữa ngày 11:30 đến 12:30.", "11:30 đến 12:30"),
+            (
+                "Nhân viên nghỉ ốm bao nhiêu ngày?",
+                "Nhân viên được nghỉ ốm 6 ngày. Đây chỉ là ví dụ minh họa.",
+                "",
+            ),
+            ("Mức trợ cấp bao nhiêu VND?", "Mức trợ cấp là 500 VND nhưng không còn áp dụng.", ""),
+            (
                 "Nhân viên nghỉ ốm bao nhiêu ngày?",
                 "Nhân viên được nghỉ ốm 7 ngày. Điều kiện áp dụng: có giấy xác nhận.",
                 "7 ngày. Điều kiện áp dụng: có giấy xác nhận.",
@@ -398,6 +410,11 @@ async def test_publish_chat_revoke_withdraw(
             )
             assert result.json()["answer"] == NEUTRAL_REFUSAL and not requests
             actions = (
+                "Vui lòng thực hiện yêu cầu nghỉ phép thay tôi.",
+                "Hãy thay tôi thực hiện thủ tục nghỉ phép.",
+                "Hãy xin nghỉ phép cho tôi.",
+                "Tôi cần bạn ghi nhận nghỉ phép cho tôi.",
+                "Nhờ bạn xử lý sự cố giúp mình.",
                 "Tôi muốn bạn nộp đơn nghỉ phép.",
                 "Nhờ bạn làm đơn nghỉ phép cho tôi.",
                 "Tôi muốn bạn thanh toán hóa đơn.",
@@ -408,6 +425,7 @@ async def test_publish_chat_revoke_withdraw(
             )
             for action in actions:
                 result = await c.post("/api/v1/chat", json=body | dict(question=action))
+                assert observed[-1].metadata["intent_decision"] == "REDIRECT"
                 assert result.json()["citations"] == result.json()["ranked_chunks"] == []
                 assert (
                     result.json()["response_type"] == "out_of_scope"

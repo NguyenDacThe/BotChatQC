@@ -3,6 +3,7 @@
 import re
 from dataclasses import dataclass
 
+from minhan.intent import folded
 from minhan.kb import clean, plain
 
 PAIR = re.compile(r"(.+?) ([A-Z]) / ([A-Z])( .+)?")
@@ -217,3 +218,32 @@ def aligned_rows(html: str, title: str, source: list[str]) -> list[Row]:
     if paired and cursor < len(source) and BAND.fullmatch(source[cursor].split()[0]):
         return []
     return rows
+
+
+# A selector can choose a nearby row even when every header matches.
+# Match the key in the data cells, never in the title or an example column.
+_LEVEL = re.compile(r"\b(?:nghiem trong|khan cap|rat cao|cao|trung binh|thong thuong|thap)\b")
+_REQUIREMENT = re.compile(
+    r"\b(?:(khong|chua|da) )?(?:lam )?(du nam|du dieu kien|duoc duyet|co hoa don|huong luong)\b"
+)
+
+
+def row_applies(q: str, text: str) -> bool:
+    if " — " in text:
+        header, row = text.split(" — ", 1)
+    elif text.count(" | ") >= 2:
+        header, row = text.rsplit(" | ", 1)
+    else:
+        return True
+    body = folded(row)
+    columns = folded(header)
+    if "su co" in columns and "xac nhan" in columns:
+        label = _LEVEL.match(body)
+        levels = _LEVEL.findall(q)
+        if not label or levels != [label[0]]:
+            return False
+    requested = {key: polarity in ("chua", "khong") for polarity, key in _REQUIREMENT.findall(q)}
+    conditions = {
+        key: polarity in ("chua", "khong") for polarity, key in _REQUIREMENT.findall(body)
+    }
+    return requested.items() <= conditions.items()

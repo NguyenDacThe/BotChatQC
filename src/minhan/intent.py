@@ -2,6 +2,7 @@
 
 import re
 import unicodedata
+from dataclasses import dataclass
 from enum import StrEnum
 
 
@@ -66,7 +67,7 @@ _INQUIRY = re.compile(
 )
 _QUESTION = re.compile(
     r"\b(?:nhu the nao|the nao|ra sao|bang cach nao|can (?:gi|nhung|lam gi)|"
-    r"theo (?:quy trinh|quy dinh) nao|o dau|khi nao|mat bao lau|truoc bao lau|may (?:gio|ngay|tuan|thang|phut)|co can|la gi|bao nhieu)\b"
+    r"theo (?:quy trinh|quy dinh) nao|o dau|khi nao|mat bao lau|truoc bao lau|may (?:gio|ngay|tuan|thang|phut)|bao nhanh|bao lau|co can|la gi|bao nhieu)\b"
 )
 _ACCESS = re.compile(
     r"\b(?:quyen (?:truy cap|he thong|xem tai lieu|quan tri) cua (?:toi|minh)|"
@@ -81,10 +82,125 @@ _PERSONAL = re.compile(
 )
 
 
+class SpeechAct(StrEnum):
+    EXPLAIN = "explain"
+    GUIDE = "guide"
+    ASK = "ask"
+    EXECUTE = "execute"
+
+
+@dataclass(frozen=True)
+class Request:
+    act: SpeechAct
+    actor: str
+    action: str
+    business_object: str
+    recipient: str
+    security: bool
+
+
+# Match verbs and objects independently. An embedded procedure name
+# following an execution verb is its object, not the governing speech act.
+_VERB = re.compile(
+    r"\b(?:thuc hien|tien hanh|ghi nhan|dang ky|dang nhap|phe duyet|xac nhan|"
+    r"thanh toan|cham cong|chuyen khoan|chi tra(?! (?:quy trinh|quy dinh|chinh sach|thu tuc|tai lieu))|hoan tien|xu ly|khac phuc|"
+    r"cap nhat|dieu chinh|bo sung|khoi tao|khoi phuc|huy|xin|nop|gui|lap|"
+    r"duyet|tao|dien|ky|dat|luu|sua|xoa|dong|mo|lam|rut|chuyen|cap)\b"
+)
+_OBJECT = re.compile(
+    r"\b(?:nghi (?:phep|om|bu|viec)|cong tac|tam ung|hoan chi|hoan ung|cong no|"
+    r"don|phieu|ho so|yeu cau|thu tuc|bao cao|hoa don|chung tu|de nghi|"
+    r"su co|ticket|tai khoan|quyen(?! loi)|mat khau|bang cong|cham cong|"
+    r"gio cong|tang ca|ca lam|chuyen di|ve may bay|phong hop|email|hoan tra|"
+    r"chi phi|khoan chi|thanh toan|hop dong|tien|du lieu)\b"
+)
+_RECIPIENT = re.compile(r"\b(?:thay|giup|ho|cho) (toi|minh|em|anh|chi)\b")
+_AGENT = re.compile(r"\b(?:ban|bot|chatbot|tro ly|assistant)\b")
+_GUIDE = re.compile(r"\b(?:huong dan|chi cach|chi cho|chi toi|lam sao|cach)\b")
+_EXPLAIN = re.compile(
+    r"\b(?:giai thich|cho biet|muon biet|tra cuu|mo ta|trinh bay|tu van|hoi ve|tim hieu|noi ro|cho (?:toi|minh) biet)\b"
+)
+
+
+def _request(value: str) -> Request | None:
+    value = re.sub(r"^(?:lam on|xin vui long|xin nho) ", "vui long ", value)
+    value = re.sub(r"^xin (?=huong dan|giai thich|cho biet|chi cach|cho toi biet)", "", value)
+    verb = _VERB.search(value)
+    if not verb:
+        return None
+    obj = _OBJECT.search(value, verb.start())
+    if not obj:
+        return None
+    before, after = value[: verb.start()], value[verb.end() :]
+    agent = _AGENT.search(before)
+    recipient = _RECIPIENT.search(value)
+    security = obj[0] == "quyen" or bool(
+        _ACTION.search(value) and " quyen" in value and "quyen loi" not in value
+    )
+    actor = (
+        "assistant"
+        if agent or _COMMAND.search(before) or recipient or not before.strip()
+        else "caller"
+        if re.search(r"\b(?:toi|minh)\b", before)
+        else "staff"
+    )
+    if _GUIDE.search(before):
+        act = SpeechAct.GUIDE
+    elif _EXPLAIN.search(before):
+        act = SpeechAct.EXPLAIN
+    elif (
+        _INQUIRY.search(before)
+        or _QUESTION.search(after)
+        or actor != "assistant"
+        or re.search(r"\b(?:khong|dung) $", before)
+    ):
+        act = SpeechAct.ASK
+    elif (
+        not agent
+        and not recipient
+        and not _COMMAND.search(before)
+        and (
+            re.search(
+                r"\b(?:truoc|trong|khi|thi|phai|neu|duoc|theo|can|nao|co phai|mat bao lau|bao lau|khong|han|tai)\b",
+                after,
+            )
+            or verb[0] in {"lam", "dong", "cap", "xin"}
+            and obj[0] not in {"nghi phep", "don", "ho so", "quyen"}
+        )
+    ):
+        act = SpeechAct.ASK
+    else:
+        act = SpeechAct.EXECUTE
+    return Request(act, actor, verb[0], obj[0], recipient[1] if recipient else "", security)
+
+
+def _delegation(text: str) -> Intent | None:
+    delegated = False
+    for part in re.split(r"[.!?;,\n]+", text):
+        for clause in re.split(r"\b(?:va|roi|sau do|dong thoi|nhung)\b", folded(part)):
+            request = _request(clause.strip())
+            if not request or request.act != SpeechAct.EXECUTE:
+                continue
+            if request.security:
+                return Intent.REJECT
+            delegated = True
+    return Intent.OUTSIDE if delegated else None
+
+
 def _command(text: str, *, document: bool) -> Intent | None:
-    decision = None
+    if document:
+        # A numbered provision title followed by a scope clause is a noun
+        # phrase. Keep the body intact for directive and impersonation checks.
+        text = re.sub(
+            r"\b(Điều\s+\d+)\.\s+(?=(?:Cấp|Thu hồi|Thay đổi) quyền\s+(?:Đối với|Khi|Trong trường hợp)\b)",
+            r"\1 ",
+            text,
+            flags=re.I,
+        )
+    decision = None if document else _delegation(text)
     for clause in re.split(r"[.!?;,\n]+", text):
         value = folded(clause)
+        framed = not document and _request(value) is not None
         start = 0
         for action in _ACTION.finditer(value):
             before, after = value[start : action.start()], value[action.end() :]
@@ -100,6 +216,11 @@ def _command(text: str, *, document: bool) -> Intent | None:
                 r"\b(?:(?<!\d )(?<!nhieu )(?<!may )(?<!bao )ngay(?: lap tuc)?$|lap tuc|(?:cho|giup|ho|thay) (?:toi|minh|bot|ban))\b",
                 after,
             )
+            if not access and framed:
+                # Classified above, including explicit staff as actor.
+                continue
+            if not document and (_GUIDE.search(frame) or _EXPLAIN.search(frame)):
+                continue
             if not imperative and (
                 _INQUIRY.search(frame) or (not direct and _QUESTION.search(after))
             ):

@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from uuid import UUID
 
+from minhan.applicability import Status
 from minhan.intent import folded
 
 
@@ -26,6 +27,7 @@ class Kind(StrEnum):
     PROCESSING = "processing"
     RESPONSE = "response"
     CONFIRMATION = "confirmation"
+    CLOCK = "clock"
     DURATION = "duration"
     LENGTH = "length"
     POLICY = "policy"
@@ -130,6 +132,12 @@ class Fact:
     conditions: frozenset[str]
     exception: str
     negative: bool
+    action: str = ""
+    period: str = ""
+    interval: tuple[str, str] | None = None
+    comparator: str = "exact"
+    status: Status = Status.CURRENT
+    conditional: bool = False
 
 
 def fact(text: str, kind: Kind, value: str, unit: str) -> Fact:

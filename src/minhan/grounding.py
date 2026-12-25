@@ -1,12 +1,15 @@
 """Conservative checks on complete, server-extracted passages before rendering."""
 
 import re
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
+from minhan.applicability import Status, requested_status, rules, status
 from minhan.chat import explicit_sources
 from minhan.facts import Claim, Kind, clauses, extract, fact, pending
 from minhan.intent import folded, unsafe_content
-from minhan.tables import TOTAL, render_total
+from minhan.tables import TOTAL, render_total, row_applies
+from minhan.temporal import deadline, prove_schedule, schedule
 
 if TYPE_CHECKING:
     from minhan.domain import AuthorizedScope
@@ -108,6 +111,9 @@ def _normalize(text: str) -> str:
     # Preserve fractional percentages as a single measure in the matching
     # copy. Neither the integer nor the fractional part can stand alone.
     text = re.sub(r"(?<=\d)[,.](?=\d{1,2}\s*(?:%|phần trăm))", " decimal ", text, flags=re.I)
+    # Preserve a time denominator on both questions and evidence before
+    # folding strips the slash. Do not reinterpret currency or date slashes.
+    text = re.sub(r"\b(giờ|gio|phút|phut)\s*/\s*(?=\w)", r"\1 moi ", text, flags=re.I)
     q = folded(text.replace("%", " phan tram "))
     for a, b in (
         ("ti le", "ty le"),
@@ -242,12 +248,61 @@ def _claim(p: "Passage", text: str, q: str = "") -> Claim | None:
 
 
 def _claims(q: str, p: "Passage") -> list[Claim]:
-    # A signed-off legal excerpt is an atomic unit, including exceptions.
-    if p.evidence.mapping.provision_key and re.fullmatch(r" (?:noi dung )?dieu khoan (?:nay )?", q):
-        c = _claim(p, p.text)
-        return [c] if c and _matches(q, p, p.text) else []
-    spans = [p.text] if p.evidence.mapping.provision_key else clauses(p.text)
-    return [claim for span in spans if (claim := _claim(p, span, q))]
+    # Reviewed law is immutable and independently checked by the release gate.
+    m = p.evidence.mapping
+    if m.provision_key:
+        if re.fullmatch(r" (?:noi dung )?dieu khoan (?:nay )?", q):
+            c = _claim(p, p.text)
+            return [c] if c and _matches(q, p, p.text) else []
+        c = _claim(p, p.text, q)
+        return [c] if c else []
+    if not row_applies(q, p.text):
+        return []
+    wanted = requested_status(q)
+    accepted = []
+    request = schedule(q)
+    for rule in rules(p.heading, p.text):
+        if rule.status != wanted and not (
+            wanted == Status.HISTORICAL and rule.status == Status.CURRENT and " ban cu " in q
+        ):
+            continue
+        unit = replace(p, text=rule.text)
+        candidates = []
+        proof = (
+            prove_schedule(request, q, rule.text, p.heading) if request else deadline(q, rule.text)
+        )
+        if request or proof:
+            if proof and not pending(_normalize(rule.text)):
+                full = " ".join(filter(None, (p.heading, rule.text)))
+                candidates.append(
+                    Claim(
+                        m.logical_id,
+                        m.version_id,
+                        p.locator,
+                        full,
+                        proof,
+                        p.text,
+                        rule.text,
+                        (rule.text,),
+                    )
+                )
+        else:
+            candidates.extend(c for span in clauses(rule.text) if (c := _claim(unit, span, q)))
+        for c in candidates:
+            conditional = bool(
+                re.search(
+                    r"\b(?:neu|chi ap dung|dieu kien|tru khi|ngoai le|phai co|ap dung cho|voi dieu kien|mien la)\b",
+                    folded(c.text),
+                )
+            )
+            accepted.append(
+                replace(
+                    c,
+                    source_unit=p.text,
+                    evidence=replace(c.evidence, status=rule.status, conditional=conditional),
+                )
+            )
+    return accepted
 
 
 def _supports(q: str, p: "Passage") -> bool:
@@ -381,6 +436,11 @@ def verified_claims(
         return {}
 
     def single(text: str) -> dict[int, list[Claim]]:
+        if (
+            not chosen[0].evidence.mapping.provision_key
+            and status(folded(chosen[0].heading + " " + chosen[0].text)) != Status.CURRENT
+        ):
+            return {}
         claim = _claim(chosen[0], text)
         return {indices[0]: [claim]} if claim else {}
 
@@ -413,6 +473,13 @@ def verified_claims(
     if _CALC.search(folded(question)) or re.search(r"\d\s*[+*/×-]\s*\d", question):
         return {}
     parts = []
+    # An example/history marker governs the following clause across a comma.
+    question = re.sub(
+        r"\b((?:theo |trong )?(?:ví dụ|vi du|minh họa|quy định cũ|trước đây))\s*,\s*",
+        r"\1 ",
+        question,
+        flags=re.I,
+    )
     for clause in re.split(r"\s+v[àa]\s+|[,;?]+", question, flags=re.I):
         q = _normalize(re.sub(r"\btl[\s–-]*\d+\b", " ", clause, flags=re.I))
         if q.strip() not in {
@@ -444,6 +511,14 @@ def verified_claims(
             q, refs = q + tail.lstrip(), refs | ids
         joined.append((q, refs))
     parts = list(reversed(joined))
+    # A source restriction must hold for each selected passage. It cannot
+    # prove a row, supply a value or cover another part of the question.
+    restrictions = [q for q, _ in parts if q.startswith(" chi tra ")]
+    if any(not _matches(q, p, p.text) for q in restrictions for p in chosen):
+        return {}
+    parts = [(q, refs) for q, refs in parts if q not in restrictions]
+    if not parts:
+        return {}
     used: dict[int, list[Claim]] = {}
     for q, refs in parts:
         values = set()
@@ -452,6 +527,8 @@ def verified_claims(
             if refs and p.evidence.mapping.logical_id not in refs:
                 continue
             if p.rates:
+                if status(folded(p.heading + " " + p.text)) != Status.CURRENT:
+                    continue
                 rates = [r for r in p.rates if r.matches(question) and r.unit == "VND/người"]
                 if len(rates) != 1 or not any(
                     x in q for x in (" luu tru ", " cong tac ", " phu cap an ")
@@ -471,7 +548,14 @@ def verified_claims(
                 if not c:
                     continue
                 if c.evidence.unit:
-                    values.add((c.evidence.value, c.evidence.unit))
+                    values.add(
+                        (
+                            c.evidence.value,
+                            c.evidence.unit,
+                            c.evidence.period,
+                            c.evidence.comparator,
+                        )
+                    )
                 if i in indices:
                     covered = True
                     group = used.setdefault(i, [])
