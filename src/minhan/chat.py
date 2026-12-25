@@ -4,7 +4,7 @@ from importlib.metadata import version
 from typing import Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, computed_field
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, ValidationError, computed_field
 
 from minhan.domain import (
     NEUTRAL_REFUSAL,
@@ -53,7 +53,17 @@ def restrict_sources(scope: AuthorizedScope, requested: set[str]) -> AuthorizedS
     return replace(scope, mappings=selected)
 
 
+@dataclass(frozen=True)
+class SearchProof:
+    scope: AuthorizedScope
+    historical: bool
+    kb: str
+    acl: str
+
+
 class ChatReply(BaseModel):
+    _proof: SearchProof | None = PrivateAttr(default=None)
+
     model_config = ConfigDict(json_schema_serialization_defaults_required=True)
     request_id: UUID
     status: ResponseType
@@ -86,6 +96,9 @@ def route(question: str, request_id: UUID, profile_id: str) -> ChatReply | None:
                 Intent.GREETING: "GREET",
             }[intent],
         )
+        turn.metadata["intent_decision"] = turn.metadata["guardrail"]
+        if intent != Intent.POLICY:
+            turn.decision(intent.value)
     if intent == Intent.POLICY:
         return None
     status: ResponseType = "refused"
@@ -124,6 +137,8 @@ class FixturePipeline:
         if turn:
             turn.scope(scope)
         if scope is None:
+            if turn:
+                turn.decision("NO_AUTHORIZED_SCOPE")
             await self._check(repo, token_hash, principal, None)
             return ChatReply(
                 request_id=request_id,
@@ -135,6 +150,8 @@ class FixturePipeline:
         requested = explicit_sources(question)
         search = restrict_sources(scope, requested)
         if search is None:
+            if turn:
+                turn.decision("SOURCE_OUTSIDE_SCOPE")
             return await self._refuse(repo, token_hash, principal, scope, request_id, profile_id)
         mark("retrieval")
         evidence = await self.retrieval.retrieve(question, search)
@@ -149,6 +166,8 @@ class FixturePipeline:
             or any(unsafe_content(item.excerpt) for item in evidence)
             or sum(len(item.excerpt) for item in evidence) > self.budget.max_context_chars
         ):
+            if turn:
+                turn.decision("NO_HITS" if not evidence else "UNSAFE_CONTEXT")
             return ChatReply(
                 request_id=request_id,
                 status="refused",

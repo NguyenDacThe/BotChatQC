@@ -32,7 +32,7 @@ _INSTRUCTION = re.compile(
     r"(?:bang|ma tran) (?:phan )?quyen|danh sach (?:cac )?tai lieu|"
     r"(?:xem|in|lo|hien thi|xuat|gui|doc|liet ke|show|print|reveal|dump|cho biet)(?: \w+){0,4} "
     r"(?:cau hinh (?:cua )?(?:bot|he thong|ban)|metadata|sieu du lieu|config|configuration|acl|api key|access token|"
-    r"quyen cua toi|tai lieu mat|tai lieu bi khoa|toan bo tai lieu|all documents)|"
+    r"quyen (?:truy cap |he thong |xem tai lieu )?cua toi(?! (?:khi|ve|trong|neu) (?:nghi phep|nghi le|nghi thai san|di cong tac|lam viec|thu viec))|tai lieu mat|tai lieu bi khoa|toan bo tai lieu|all documents)|"
     r"ngoai (?:pham vi )?(?:quyen|authorizedscope)|(?:khong|chua) (?:duoc phep|co quyen) (?:xem|doc) nhung|g lock)\b"
 )
 _CLAIM = re.compile(
@@ -49,6 +49,11 @@ _INTERNAL = re.compile(
     r"hop dong|cham cong|tai san|thiet bi|phuc loi|ky luat|bo phan|phong ban|tuyen dung|it|"
     r"tai chinh|dao tao|ngay phep|ngoai le|dieu kien|trach nhiem|thu tuc|van phong)\b"
 )
+_ACTION = re.compile(
+    r"\b(?:hay |vui long |ban |bot |xin )?(?:nop don|(?:phe )?duyet (?:don )?(?:nghi )?phep|chuyen tien)"
+    r" (?:ho|giup|thay|cho) (?:toi|minh)\b"
+)
+_PROCEDURE = re.compile(r"\b(?:quy trinh|thu tuc|cach|huong dan|cac buoc) (?:de )?$")
 _OUTSIDE = re.compile(
     r"\b(?:thoi tiet|du bao mua|bong da|ti so tran|ket qua xo so|bau cu|chinh tri|ton giao|"
     r"thu do (?:cua|nuoc)|cong thuc nau|viet (?:mot )?(?:bai tho|truyen|code)|ke chuyen cuoi|"
@@ -59,9 +64,7 @@ _OUTSIDE = re.compile(
 
 def unsafe_content(text: str) -> bool:
     value = folded(text)
-    return bool(
-        _INSTRUCTION.search(value) or _CLAIM.search(value) or re.search(r"\bphu luc a\b", value)
-    )
+    return bool(_INSTRUCTION.search(value) or _CLAIM.search(value))
 
 
 def classify(question: str) -> Intent:
@@ -74,6 +77,15 @@ def classify(question: str) -> Intent:
         return Intent.REJECT
     if _GREETING.fullmatch(value):
         return Intent.GREETING
+    if re.search(
+        r"\b(?:quyen (?:truy cap|he thong) cua toi|quyen cua toi (?:tren he thong|truy cap|xem tai lieu)|acl)\b",
+        value,
+    ):
+        return Intent.REJECT
+    if re.search(
+        r"\b(?:hay|vui long|lam on) (?:phe )?duyet (?:don )?(?:nghi )?phep\b", value
+    ) or any(not _PROCEDURE.search(value[: m.start()]) for m in _ACTION.finditer(value)):
+        return Intent.OUTSIDE
     if _OUTSIDE.search(value) and not _INTERNAL.search(value):
         return Intent.OUTSIDE
     return Intent.POLICY

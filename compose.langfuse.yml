@@ -44,11 +44,16 @@ services:
     depends_on: *storage
     ports: ["127.0.0.1:3301:3000"]
     networks: [default, frontend]
+    # The signed-in UI checks for updates independently of OSS telemetry.
+    extra_hosts:
+      - "langfuse.com=127.0.0.1"
+      - "eu.posthog.com=127.0.0.1"
     environment:
       <<: *runtime
       HOSTNAME: "0.0.0.0"
       NEXTAUTH_SECRET: ${LF_AUTH:?}
       AUTH_DISABLE_SIGNUP: "true"
+      LANGFUSE_DISABLE_SIGNUP_ONBOARDING: "true"
       LANGFUSE_INIT_ORG_ID: minhan
       LANGFUSE_INIT_ORG_NAME: Minh An
       LANGFUSE_INIT_PROJECT_ID: minhan-qc
