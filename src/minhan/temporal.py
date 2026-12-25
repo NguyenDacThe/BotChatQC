@@ -10,7 +10,12 @@ from minhan.intent import folded
 _CLOCK = r"(?<!\d)([01]?\d|2[0-3])[:h]([0-5]\d)(?!\d)"
 _INTERVAL = re.compile(_CLOCK + r"\s*(?:đến|den|tới|toi|[-–—])\s*" + _CLOCK, re.I)
 _PERIOD = re.compile(r"\b(?:moi|hang|mot|tren|theo|tung) (ngay|tuan|thang)\b")
-_DURATION = re.compile(r"\b(\d+) (gio|phut)(?: (?:moi|hang|mot|tren|tung) (ngay|tuan|thang))?\b")
+_DURATION = re.compile(
+    r"\b(\d+) (gio|tieng|phut|lan)(?: (?:moi|hang|mot|tren|tung) (ngay|tuan|thang))?\b"
+)
+_DAY = r"(?:thu (?:hai|ba|tu|nam|sau|bay)|chu nhat)"
+_DAYS = re.compile(rf"\b({_DAY})(?: (den|toi) ({_DAY})|((?: (?:va )?{_DAY})+))\b")
+_CALENDAR = re.compile(r"\b(?:thu (?:may|nao)|ngay nao|cac thu|nhung thu)\b")
 _ACTIVITY = re.compile(
     r"\b(?:nghi trua|nghi giua ngay|nghi giua ca|lam viec|gio lam(?! viec)|gio hanh chinh|lich tieu chuan|ca lam|truc|bao tri|tiep nhan|mo cua)\b"
 )
@@ -46,15 +51,21 @@ class Schedule:
 
 def schedule(q: str) -> Schedule | None:
     match = _ACTIVITY.search(q)
+    calendar = _CALENDAR.search(q)
+    frequency = re.search(r"\b(?:may|bao nhieu|so) lan\b", q)
     if (
         not match
-        or not _TIME_QUESTION.search(q)
+        or not (calendar or frequency or _TIME_QUESTION.search(q))
         or _OTHER.search(q)
         or re.search(r"\b(?:may|nhieu|so) ngay lam viec\b", q)
     ):
         return None
     duration = re.search(r"\b(?:bao nhieu (gio|phut)|may (phut)|bao lau)\b", q)
     period = _PERIOD.search(q)
+    if calendar:
+        return Schedule(activity(match[0]), Kind.WEEKDAY, "weekday", "")
+    if frequency:
+        return Schedule(activity(match[0]), Kind.FREQUENCY, "lan", period[1] if period else "")
     return Schedule(
         activity(match[0]),
         Kind.DURATION if duration or period else Kind.CLOCK,
@@ -77,6 +88,16 @@ def _measures(text: str, target: str) -> list[Fact]:
         tail = tokens[
             match.end() : matches[i + 1].start() if i + 1 < len(matches) else len(tokens)
         ].strip()
+        days = _DAYS.search(tail)
+        if days and _LINK.fullmatch(tail[: days.start()]):
+            weekdays = f"{days[1]}–{days[3]}" if days[2] else days[0]
+            result.append(
+                replace(
+                    fact(tokens, Kind.WEEKDAY, weekdays, "weekday"),
+                    action=target,
+                    comparator="range" if days[2] else "set",
+                )
+            )
         prefix, marker, _ = tail.partition("clockrange")
         if marker and _LINK.fullmatch(prefix):
             clock = intervals[tokens[: match.end()].split().count("clockrange")]
@@ -102,7 +123,12 @@ def _measures(text: str, target: str) -> list[Fact]:
                 break
             result.append(
                 replace(
-                    fact(tokens, Kind.DURATION, value[1], value[2]),
+                    fact(
+                        tokens,
+                        Kind.FREQUENCY if value[2] == "lan" else Kind.DURATION,
+                        value[1],
+                        "gio" if value[2] == "tieng" else value[2],
+                    ),
                     action=target,
                     period=value[3] or "",
                     comparator=comparator(between),
@@ -110,6 +136,33 @@ def _measures(text: str, target: str) -> list[Fact]:
             )
             end = value.end() + 1
     return result
+
+
+def contains_measure(quote: str, proof: Fact) -> bool:
+    """The quote must witness the same measure, not another one in the rule."""
+    if not proof.unit:
+        return True
+    if proof.interval:
+        for interval in _INTERVAL.finditer(quote):
+            h, m, h2, m2 = map(int, interval.groups())
+            if (f"{h:02}:{m:02}", f"{h2:02}:{m2:02}") == proof.interval:
+                return True
+        return False
+    if proof.kind == Kind.WEEKDAY:
+        return any(
+            (f"{d[1]}–{d[3]}" if d[2] else d[0]) == proof.value
+            for d in _DAYS.finditer(folded(quote))
+        )
+    if proof.period:
+        return any(
+            (m[1], "gio" if m[2] == "tieng" else m[2], m[3])
+            == (proof.value, proof.unit, proof.period)
+            for m in _DURATION.finditer(folded(quote.replace("/", " moi ")))
+        )
+    # An aligned table can supply the unit via a separate column header.
+    number = re.sub(r"(?<=\d)\.(?=\d{3}\b)", "", quote)
+    number = re.sub(r"(?<=\d),(?=\d)", ".", number)
+    return bool(re.search(rf"(?<![\d.]){re.escape(proof.value)}(?!\d|\.\d)", number))
 
 
 def comparator(text: str) -> str:
@@ -122,7 +175,11 @@ def comparator(text: str) -> str:
 
 def prove_schedule(req: Schedule, q: str, text: str, heading: str = "") -> Fact | None:
     body = folded(heading + " " + text)
-    if re.search(r"\b(?:bao nhieu|may|so) (?:ngay|tuan|thang|nam|lan|giay|tien|vnd)\b", q):
+    if re.search(r"\b(?:bao nhieu|may|so) (?:ngay|tuan|thang|nam|giay|tien|vnd)\b", q):
+        return None
+    if req.kind == Kind.WEEKDAY and re.search(r"\b(?:gio|phut|lan|thang|nam|bao lau)\b", q):
+        return None
+    if req.kind == Kind.FREQUENCY and (not req.period or re.search(r"\b(?:gio|phut)\b", q)):
         return None
     restrictions = r"\b(?:ngoai gio|ca toi|ca dem|thu viec|lam them|tang ca|ngay le|cuoi tuan)\b"
     if set(re.findall(restrictions, body)) != set(re.findall(restrictions, q)):
@@ -150,7 +207,7 @@ def prove_schedule(req: Schedule, q: str, text: str, heading: str = "") -> Fact 
     if re.search(r"\b(?:khong|chua) (?:lam viec|nghi|ap dung|duoc|truc|co lich)\b", body):
         return None
     if re.search(
-        r"\b(?:khong|chua|neu|tru khi|thu bay|chu nhat|ngay le|ngay nghi|ngoai le|cuoi tuan|\d+)\b",
+        rf"\b(?:khong|chua|neu|tru khi|{_DAY}|ngay le|ngay nghi|ngoai le|cuoi tuan|\d+)\b",
         q,
     ):
         return None

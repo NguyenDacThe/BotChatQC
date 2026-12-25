@@ -14,14 +14,16 @@ from minhan.config import IsolatedSettings
 from minhan.db import PostgresRepository, engine_for, ingestion_jobs, provisions, versions
 from minhan.domain import NEUTRAL_REFUSAL, AuthorizedScope, Evidence, Mapping, ServiceError
 from minhan.kb import PROFILE, acl_hash, digest, job_key
-from minhan.live import Runtime
+from minhan.live import Passage, Runtime
 from minhan.manifest import ValidatedCorpus
 from minhan.ragflow import document_pages, validate_response
 from minhan.release import CheckedFile, Provision, Release, publish
+from minhan.semantic import SemanticQuery
 from scripts.ingest import filename, stage
 from scripts.seed_personas import seed
 from scripts.stage_law import pin_parts, validate_pages
 from tests.helpers import AS_OF, USER
+from tests.semantic_fixtures import proposal, selection
 from tests.test_postgres import fixture_corpus, migrate
 
 origin, normal = fixture_corpus().documents
@@ -364,7 +366,18 @@ async def test_two_provisions_combined_answer_and_partial_rollback(
             )
         )
         monkeypatch.setattr("minhan.live.RAGFlowGateway.retrieve", gateway)
-        selector = AsyncMock(return_value=[0, 1])
+
+        async def propose(_s: object, _q: str, choices: list[Passage]) -> SemanticQuery:
+            return selection(
+                *(
+                    proposal(internal, "location", ref=i)
+                    if c.text == internal
+                    else proposal("12 ngày", "duration", "12", "ngay", negative=True, ref=i)
+                    for i, c in enumerate(choices)
+                )
+            )
+
+        selector = AsyncMock(side_effect=propose)
         monkeypatch.setattr("minhan.live.choose", selector)
         reply = await runtime.answer(
             repo, "token", principal, "Thời hạn bao nhiêu ngày và nộp phiếu ở đâu?", uuid4()
@@ -398,10 +411,11 @@ async def test_two_provisions_combined_answer_and_partial_rollback(
             assert gateway.await_count == 2
             gateway.assert_awaited_with(pair.split(" và ")[int(legal_first)], scope)
         gateway.side_effect = None
-        selector.return_value = [0]
+        selector.side_effect = None
+        selector.return_value = selection(proposal(internal, "location"))
         partial = await runtime.answer(repo, "token", principal, pair, uuid4())
         assert partial.answer == NEUTRAL_REFUSAL and not partial.citations
-        selector.return_value = []
+        selector.return_value = selection()
         absent = await runtime.answer(
             repo, "token", principal, "Có quy định nào về 999 tháng?", uuid4()
         )

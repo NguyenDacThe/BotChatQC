@@ -28,6 +28,8 @@ class Kind(StrEnum):
     RESPONSE = "response"
     CONFIRMATION = "confirmation"
     CLOCK = "clock"
+    WEEKDAY = "weekday"
+    FREQUENCY = "frequency"
     DURATION = "duration"
     LENGTH = "length"
     POLICY = "policy"
@@ -176,6 +178,7 @@ class Claim:
     source_unit: str
     predicate_span: str
     qualifiers: tuple[str, ...]
+    rule: int = 0
 
 
 def clauses(text: str) -> list[str]:

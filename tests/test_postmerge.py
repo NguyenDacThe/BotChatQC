@@ -29,6 +29,7 @@ from scripts import langfuse_local
 from scripts.ingest import filename, stage
 from scripts.seed_personas import seed
 from tests.helpers import AS_OF, PASSWORD, USER, FixtureModel, record
+from tests.semantic_fixtures import proposal, selection
 from tests.test_api import BODY, HEADERS, authenticated_repo, client_for
 from tests.test_blockers import LINES, table
 from tests.test_postgres import fixture_corpus, migrate
@@ -113,7 +114,10 @@ async def test_selector_is_not_proof(
     monkeypatch.setattr(
         "minhan.live.RAGFlowGateway.retrieve", AsyncMock(return_value=(Evidence(m, "a", passage),))
     )
-    monkeypatch.setattr("minhan.live.choose", AsyncMock(return_value=[0]))
+    monkeypatch.setattr(
+        "minhan.live.choose",
+        AsyncMock(return_value=selection(proposal("12 ngày", "leave", "12", "ngay"))),
+    )
     r = await rt.answer(repo, "token", USER, question, uuid4())
     if allowed:
         assert r.status == "answered" and r.answer.startswith(passage) and len(r.citations) == 1

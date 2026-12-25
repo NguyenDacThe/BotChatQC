@@ -113,9 +113,14 @@ def _normalize(text: str) -> str:
     text = re.sub(r"(?<=\d)[,.](?=\d{1,2}\s*(?:%|phần trăm))", " decimal ", text, flags=re.I)
     # Preserve a time denominator on both questions and evidence before
     # folding strips the slash. Do not reinterpret currency or date slashes.
-    text = re.sub(r"\b(giờ|gio|phút|phut)\s*/\s*(?=\w)", r"\1 moi ", text, flags=re.I)
+    text = re.sub(
+        r"\b(giờ|gio|tiếng|tieng|phút|phut|lần|lan)\s*/\s*(?=\w)", r"\1 moi ", text, flags=re.I
+    )
     q = folded(text.replace("%", " phan tram "))
     for a, b in (
+        ("may tieng(?! (?:anh|viet|phap|trung))", "bao nhieu gio"),
+        (r"((?:\d+|may|bao nhieu|so) )tieng(?! (?:anh|viet|phap|trung))", r"\1gio"),
+        (r"((?:bao nhieu|may) (?:gio|phut|lan)) (ngay|tuan|thang)$", r"\1 moi \2"),
         ("ti le", "ty le"),
         ("nguoi lao dong", "nhan vien"),
         ("nghi benh", "nghi om"),
@@ -261,7 +266,7 @@ def _claims(q: str, p: "Passage") -> list[Claim]:
     wanted = requested_status(q)
     accepted = []
     request = schedule(q)
-    for rule in rules(p.heading, p.text):
+    for ordinal, rule in enumerate(rules(p.heading, p.text)):
         if rule.status != wanted and not (
             wanted == Status.HISTORICAL and rule.status == Status.CURRENT and " ban cu " in q
         ):
@@ -298,6 +303,7 @@ def _claims(q: str, p: "Passage") -> list[Claim]:
             accepted.append(
                 replace(
                     c,
+                    rule=ordinal,
                     source_unit=p.text,
                     evidence=replace(c.evidence, status=rule.status, conditional=conditional),
                 )

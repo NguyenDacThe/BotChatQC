@@ -12,11 +12,21 @@ class Status(StrEnum):
     HISTORICAL = "historical"
     REVOKED = "revoked"
     PROPOSED = "proposed"
+    INAPPLICABLE = "inapplicable"
     EXAMPLE = "example"
     UNKNOWN = "unknown"
 
 
-_EXAMPLE = re.compile(r"\b(?:vi du(?! phan loai)|minh hoa|gia su|gia dinh rang|tinh huong mau)\b")
+_EXAMPLE = re.compile(
+    r"\b(?:vi du(?! phan loai)|minh hoa|gia su|gia dinh rang|tinh huong mau|"
+    r"(?:tinh chat|mang tinh|la|tinh huong|truong hop|kich ban) gia dinh)\b"
+)
+_USE = re.compile(
+    r"\b(?:khong|chua) (?:con |duoc |the )*(?:dung|su dung|ap dung|lam (?:can cu|co so))"
+    r"(?= (?:de|trong thuc te|vao thuc te|cho ho so|giai quyet|xu ly)|$)"
+)
+_NEGATED = re.compile(r"\b(?:chua|khong)(?: (?:he|tung|bi|duoc))* $")
+_DOUBLE = re.compile(r"\bkhong (?:phai (?:la )?)?(?:khong|chua)\b")
 _HISTORY = re.compile(
     r"\b(?:truoc day|truoc kia|tung duoc|(?:quy dinh|chinh sach|muc|che do) (?:cu|truoc day))\b"
 )
@@ -41,8 +51,18 @@ _BREAK = re.compile(
 
 
 def status(text: str) -> Status:
-    if _REMOVED.search(text):
+    if _DOUBLE.search(text):
+        return Status.UNKNOWN
+    for change in _REMOVED.finditer(text):
+        if _NEGATED.search(text[: change.start()]):
+            # Negating a withdrawal is not evidence of a grant. A separate
+            # predicate and a valid document version are still required.
+            if change[0].startswith(("khong ", "da ")):
+                return Status.UNKNOWN
+            continue
         return Status.REVOKED
+    if _USE.search(text):
+        return Status.INAPPLICABLE
     if _PROPOSAL.search(text):
         return Status.PROPOSED
     if _EXAMPLE.search(text):
@@ -92,6 +112,10 @@ def rules(heading: str, text: str) -> list[Rule]:
             groups.append(text[start : boundary.start()])
             start = boundary.end()
     groups.append(text[start:])
-    return [
-        Rule(t, inherited if inherited != Status.CURRENT else status(folded(t))) for t in groups
-    ]
+    result = []
+    for t in groups:
+        local = status(folded(t))
+        if inherited != Status.CURRENT:
+            local = inherited if local in (Status.CURRENT, inherited) else Status.UNKNOWN
+        result.append(Rule(t, local))
+    return result

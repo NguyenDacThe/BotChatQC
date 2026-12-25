@@ -26,6 +26,7 @@ from scripts.ocr_law import checkpoint
 from scripts.seed_personas import seed
 from scripts.stage_law import stage as stage_law
 from tests.helpers import AS_OF, USER, record
+from tests.semantic_fixtures import proposal, selection
 from tests.test_postgres import fixture_corpus, migrate
 
 TITLE = "Chi theo vùng (VND/người)"
@@ -312,7 +313,9 @@ async def test_provision_rollback(test_database_dsn: str, monkeypatch: pytest.Mo
         assert scoped and len(scoped.mappings) == 2 and scoped.mappings[1].document_id == "extract"
         assert not await runtime.scope(repo, "token", principal, True)
         monkeypatch.setattr("minhan.live.reserve", lambda s: None)
-        monkeypatch.setattr("minhan.live.choose", AsyncMock(return_value=[0]))
+        monkeypatch.setattr(
+            "minhan.live.choose", AsyncMock(return_value=selection(proposal(excerpt)))
+        )
         monkeypatch.setattr(
             "minhan.live.RAGFlowGateway.retrieve",
             AsyncMock(return_value=(Evidence(scoped.mappings[1], "part", excerpt),)),
@@ -355,7 +358,7 @@ async def test_runtime_rate_and_empty_selection(old: bool, monkeypatch: pytest.M
     monkeypatch.setattr("minhan.live.reserve", lambda s: None)
     monkeypatch.setattr("minhan.live.read_passages", lambda s, d: LINES)
     fetch = AsyncMock(return_value=(Evidence(m, "row", HTML),))
-    choose = AsyncMock(return_value=[])
+    choose = AsyncMock(return_value=selection())
     monkeypatch.setattr("minhan.live.RAGFlowGateway.retrieve", fetch)
     monkeypatch.setattr("minhan.live.choose", choose)
     repo = AsyncMock(spec=PostgresRepository)
@@ -407,7 +410,7 @@ async def test_authorized_zone_and_total(monkeypatch: pytest.MonkeyPatch) -> Non
     monkeypatch.setattr("minhan.live.read_passages", lambda s, d: LINES)
     gateway = AsyncMock(return_value=(hit,))
     monkeypatch.setattr("minhan.live.RAGFlowGateway.retrieve", gateway)
-    choose = AsyncMock(return_value=[])
+    choose = AsyncMock(return_value=selection())
     monkeypatch.setattr("minhan.live.choose", choose)
     q = "Tổng trần lưu trú một đêm và ăn một ngày cho T3 vùng B là bao nhiêu?"
     reply = await runtime.answer(repo, "token", USER, q, uuid4())

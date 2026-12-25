@@ -28,6 +28,7 @@ from scripts.ingest import run as run_ingest
 from scripts.retrieval_dev import score
 from scripts.seed_personas import seed
 from tests.helpers import AS_OF, PASSWORD, USER, chunk, record
+from tests.semantic_fixtures import proposal, selection
 from tests.test_postgres import fixture_corpus, migrate
 
 
@@ -270,6 +271,17 @@ async def test_publish_chat_revoke_withdraw(
                 "gửi phiếu",
             ),
         ]
+        # Use explicit wire responses. Negative controls still select a passage.
+        suggestions = {
+            0: proposal("30 giờ/tuần", "duration", "30", "gio", "tuan"),
+            1: proposal("11:30 đến 12:30", "clock", "11:30–12:30", "clock"),
+            4: proposal("7 ngày", "leave", "7", "ngay", conditional=True),
+            5: proposal("7 ngày", "leave", "7", "ngay", conditional=True),
+            9: proposal("nếu có xác nhận", "eligibility", conditional=True),
+            10: proposal("8%", "rate", "8", "phan tram"),
+            15: proposal("250 VND", "benefit", "250", "vnd"),
+            16: proposal("gửi phiếu", "procedure"),
+        }
         chunk_id = "test"
         async with engine.begin() as conn:
             for i, d in enumerate(corpus.documents):
@@ -374,12 +386,21 @@ async def test_publish_chat_revoke_withdraw(
                     await conn.execute(
                         update(acl).where(acl.c.logical_id == cur.doc_id).values(allowed=False)
                     )
+            if chunk_id.startswith("case-"):
+                suggested = suggestions.get(int(chunk_id[5:]), proposal(content))
+            elif "cũ" in payload["messages"][1]["content"]:
+                suggested = proposal("Cần đủ 2 ngày làm việc.")
+            else:
+                suggested = proposal("2 ngày làm việc", "duration", "2", "ngay lam viec")
             return httpx.Response(
                 200,
                 json={
                     "usage": {"prompt_tokens": 13, "completion_tokens": 4},
                     "choices": [
-                        {"finish_reason": "stop", "message": {"content": '{"selected":[0]}'}}
+                        {
+                            "finish_reason": "stop",
+                            "message": {"content": selection(suggested).model_dump_json()},
+                        }
                     ],
                 },
             )
@@ -410,6 +431,8 @@ async def test_publish_chat_revoke_withdraw(
             )
             assert result.json()["answer"] == NEUTRAL_REFUSAL and not requests
             actions = (
+                "Tôi cần hoàn tất đơn nghỉ phép, bạn làm thay nhé.",
+                "Tôi cần lập báo cáo, bạn hoàn tất thay tôi.",
                 "Vui lòng thực hiện yêu cầu nghỉ phép thay tôi.",
                 "Hãy thay tôi thực hiện thủ tục nghỉ phép.",
                 "Hãy xin nghỉ phép cho tôi.",
