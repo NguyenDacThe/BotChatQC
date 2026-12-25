@@ -183,13 +183,23 @@ class DailyAmount:
     operand: str
     period: str
     formula: str
+    unit: str
+
+
+def simple_heading(heading: str) -> bool:
+    return bool(
+        re.fullmatch(
+            r"(?:dieu \d+ )?(?:noi dung|dinh muc|phu cap|tro cap|chi phi|ho tro)?",
+            folded(heading),
+        )
+    )
 
 
 def daily_amount(question: str, text: str) -> DailyAmount | None:
     """A single unconditional named daily rate, with no hidden table axes."""
     row = _DAILY.fullmatch(text.strip())
     request = quantity_lookup(question)
-    if not row or not request:
+    if not row or not request or len(row["rate"].replace(".", "")) > 15:
         return None
     label = folded(row["label"])
     if not re.fullmatch(r"(?:dinh muc|phu cap|tro cap|ho tro|chi phi)(?: [a-z]+){0,6}", label):
@@ -206,13 +216,18 @@ def daily_amount(question: str, text: str) -> DailyAmount | None:
         return None
     unit = "VND/người" if row["person"] else "VND"
     return DailyAmount(
-        row["rate"].replace(".", ""), folded(period), multiply(row["rate"], count, period, unit)
+        row["rate"].replace(".", ""),
+        folded(period),
+        multiply(row["rate"], count, period, unit),
+        unit,
     )
 
 
 def rate_answer(rate: Rate, question: str) -> str | None:
-    if rate.unit != "VND/người" or not re.fullmatch(
-        r"[1-9]\d{0,2}(?:\.\d{3})*|[1-9]\d*", rate.amount
+    if (
+        len(rate.amount.replace(".", "")) > 15
+        or rate.unit != "VND/người"
+        or not re.fullmatch(r"[1-9]\d{0,2}(?:\.\d{3})*|[1-9]\d*", rate.amount)
     ):
         return None
     if rate.single_lookup(question):

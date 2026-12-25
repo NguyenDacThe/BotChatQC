@@ -6,10 +6,18 @@ from datetime import date
 from typing import TYPE_CHECKING
 
 from minhan.applicability import Rule, Status, requested_status, rules, status
+from minhan.calculation import compose
 from minhan.chat import explicit_sources
 from minhan.facts import Claim, Kind, clauses, extract, fact, pending
 from minhan.intent import folded, unsafe_content
-from minhan.tables import daily_amount, rate_answer, render_total, row_applies, sum_request
+from minhan.tables import (
+    daily_amount,
+    rate_answer,
+    render_total,
+    row_applies,
+    simple_heading,
+    sum_request,
+)
 from minhan.temporal import Schedule, deadline, period_modifier, prove_schedule, schedule
 
 if TYPE_CHECKING:
@@ -482,7 +490,21 @@ def verified_claims(
 
     if direct:
         if len(chosen) != 1:
-            return {}
+            plan = compose(question, choices)
+            if not plan or {i for i, _ in plan.inputs} != set(indices):
+                return {}
+            proofs: dict[int, list[Claim]] = {}
+            for i, display in plan.inputs:
+                p = choices[i]
+                if p.evidence.mapping.provision_key or not operational(p, scope):
+                    return {}
+                witness = _claim(p, p.text)
+                if not witness:
+                    return {}
+                proofs.setdefault(i, []).append(
+                    replace(witness, text=" ".join(filter(None, (display, p.heading))))
+                )
+            return proofs
         row = chosen[0]
         if total := sum_request(question):
             result = render_total(row.rates, total)
@@ -512,10 +534,7 @@ def verified_claims(
         if amount:
             if (
                 row.evidence.mapping.provision_key
-                or not re.fullmatch(
-                    r"(?:dieu \d+ )?(?:noi dung|dinh muc|phu cap|tro cap|chi phi|ho tro)?",
-                    folded(row.heading),
-                )
+                or not simple_heading(row.heading)
                 or status(folded(row.text)) != Status.CURRENT
             ):
                 return {}
@@ -668,10 +687,18 @@ def independent_claims(
             hint = (hints.pop(0),)
         matched = False
         for i in proposal.indices:
+            if i >= len(choices):
+                return {}, len(questions)
             # Validate against all aligned choices (including conflicts),
             # with only this individually proposed reference eligible.
             proof = verified_claims(
-                question, choices, [i], False, reviewed=reviewed, scope=scope, requests=hint
+                question,
+                choices,
+                [i],
+                bool(choices[i].rates),
+                reviewed=reviewed,
+                scope=scope,
+                requests=hint,
             )
             for claim in proof.get(i, []):
                 if sum(x.ref == i and x.agrees(claim) for x in proposal.claims) == 1:

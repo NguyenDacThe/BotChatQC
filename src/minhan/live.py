@@ -17,6 +17,7 @@ from pydantic import ValidationError
 from sqlalchemy import select
 
 from minhan.applicability import Status, rules, status
+from minhan.calculation import compose
 from minhan.chat import (
     ChatReply,
     Citation,
@@ -39,7 +40,7 @@ from minhan.domain import (
     Principal,
     ServiceError,
 )
-from minhan.grounding import independent_claims, verified_claims
+from minhan.grounding import independent_claims, operational, verified_claims
 from minhan.intent import (
     folded,
     independent_questions,
@@ -954,11 +955,18 @@ class Runtime:
             for p in choices
             if not p.rates
             or (
-                status(folded(p.heading + " " + p.text)) == Status.CURRENT
+                operational(p, search)
                 and not unsafe_content(" ".join((p.heading, p.text, p.cells, p.locator)))
             )
         ]
-        if not old and (clarification := clarify_zone(question_clean, choices)):
+        # Resolve each table question against all rows before any context
+        # pruning. Preserve prose candidates for the same single selector.
+        table_parts = []
+        for part in independent:
+            rows, exact = focus_rates(part, choices)
+            if exact:
+                table_parts.append(rows[0])
+        if not old and not independent and (clarification := clarify_zone(question_clean, choices)):
             if turn:
                 turn.decision("AMBIGUOUS_ZONE")
                 turn.metadata["sources"] = [
@@ -971,7 +979,11 @@ class Runtime:
                 ]
             mark("render")
             return refusal.model_copy(update={"status": "clarification", "answer": clarification})
-        if not independent and not sum_request(question_clean):
+        choices = list(
+            {(p.evidence.mapping, p.locator, p.text, p.heading): p for p in choices}.values()
+        )
+        plan = None if independent else compose(question_clean, choices)
+        if not plan and not independent and not sum_request(question_clean):
             prompt = missing_rate_input(question_clean, {r for p in choices for r in p.rates})
             if (
                 not prompt
@@ -991,9 +1003,19 @@ class Runtime:
                     turn.decision("MISSING_CONDITION")
                 mark("render")
                 return refusal.model_copy(update={"status": "clarification", "answer": prompt})
-        choices, direct = focus_rates(question_clean, choices)
-        if re.search(r"\b(?:lưu trú|phụ cấp ăn)\b", question, re.I) and re.search(
-            r"\b(?:trần|định mức|bao nhiêu)\b", question, re.I
+        if plan:
+            choices = list(dict.fromkeys(choices[i] for i, _ in plan.inputs))
+            direct = True
+        elif independent:
+            choices = [*table_parts, *(p for p in choices if not p.rates)]
+            direct = False
+        else:
+            choices, direct = focus_rates(question_clean, choices)
+        if (
+            not independent
+            and not plan
+            and re.search(r"\b(?:lưu trú|phụ cấp ăn)\b", question, re.I)
+            and re.search(r"\b(?:trần|định mức|bao nhiêu)\b", question, re.I)
         ):
             if (
                 not choices
@@ -1009,7 +1031,7 @@ class Runtime:
                 )
             ):
                 return decline("RATE_MISMATCH")
-        if not choices or (choices[0].rates and not direct and not multi):
+        if not choices or (choices[0].rates and not direct and not multi and not independent):
             return decline("NO_ALIGNED_PASSAGE")
         terms = set(re.findall(r"\w+", question.casefold()))
         choices = [
@@ -1037,7 +1059,7 @@ class Runtime:
             for p in choices
             if not unsafe_content(" ".join((p.title, p.heading, p.text, p.cells, p.locator)))
         ]
-        if direct and choices[0] not in safe:
+        if direct and len(safe) != len(choices):
             return decline("UNSAFE_PASSAGE")
         choices = safe
         choices = list({(p.evidence.mapping, p.locator, p.text): p for p in choices}.values())
@@ -1048,6 +1070,12 @@ class Runtime:
             choices.pop()
         if not choices:
             return decline("NO_SAFE_CONTEXT")
+        if plan:
+            # Recompute with final indices after sorting and budget pruning.
+            rebound = compose(question_clean, choices)
+            if not rebound or rebound.formula != plan.formula:
+                return decline("INCOMPLETE_CALCULATION")
+            plan = rebound
         if scope != await self.scope(repo, token, user, old):
             raise ServiceError(ErrorCode.STALE_SCOPE)
         mark("calculation_or_lookup" if direct else "generation")
@@ -1056,14 +1084,19 @@ class Runtime:
         if turn and not direct:
             turn.metadata["prompt_scope_checked"] = True
         proposal = None if direct else await choose(self.settings, question, choices)
-        indices = [0] if proposal is None else proposal.indices
+        indices = (
+            list(range(len(choices))) if plan else [0] if proposal is None else proposal.indices
+        )
         mark("verification")
         if scope != await self.scope(repo, token, user, old):
             raise ServiceError(ErrorCode.STALE_SCOPE)
         if pair and {bool(choices[i].evidence.mapping.provision_key) for i in indices} != set(pair):
             return decline("INCOMPLETE_PAIR")
         if not indices or (
-            choices[0].rates and not direct and (0 not in indices or len(indices) < 3)
+            choices[0].rates
+            and not direct
+            and not independent
+            and (0 not in indices or len(indices) < 3)
         ):
             return decline("INSUFFICIENT_SELECTION")
         reviews = {f.law.key: f.law for f in self.release.files if f.law}
@@ -1075,14 +1108,18 @@ class Runtime:
             and (p.locator, p.text) == (review.locator, review.excerpt)
             and supports_question(review, pair.get(True, question_clean))
         )
-        claims = verified_claims(
-            question_clean,
-            choices,
-            indices,
-            direct,
-            reviewed=reviewed,
-            scope=search,
-            requests=tuple(proposal.requests) if proposal else (),
+        claims = (
+            {}
+            if table_parts
+            else verified_claims(
+                question_clean,
+                choices,
+                indices,
+                direct,
+                reviewed=reviewed,
+                scope=search,
+                requests=tuple(proposal.requests) if proposal else (),
+            )
         )
         if not claims and proposal and independent and not pair:
             claims, absent = independent_claims(independent, choices, proposal, search, reviewed)
@@ -1121,6 +1158,8 @@ class Runtime:
                     locator=locator,
                 )
             )
+        if plan:
+            texts.append(plan.formula)
         if any(unsafe_content(text) for text in texts):
             return decline("UNSAFE_OUTPUT")
         if missing:
@@ -1131,7 +1170,7 @@ class Runtime:
             turn.metadata.update(
                 missing_parts=missing,
                 historical=old,
-                calculation=any(" × " in t or " + " in t for t in texts),
+                calculation=bool(plan) or any(" × " in t or " + " in t for t in texts),
                 partial=bool(missing),
             )
             turn.metadata["claim_types"] = [
