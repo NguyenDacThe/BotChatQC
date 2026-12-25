@@ -190,12 +190,14 @@ def test_source_reparse_component(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     (child / "policy.pdf").write_bytes(b"fixture")
     with monkeypatch.context() as mocks:
         mocks.setattr(manifest, "sys", SimpleNamespace(platform="win32"))
+        windows = SimpleNamespace(FILE_ATTRIBUTE_REPARSE_POINT=0x400)
+        mocks.setattr(manifest, "stat", windows)
         mocks.setattr(
             Path,
             "lstat",
             lambda path: SimpleNamespace(
                 st_mode=stat.S_IFDIR,
-                st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT if path == child else 0,
+                st_file_attributes=windows.FILE_ATTRIBUTE_REPARSE_POINT if path == child else 0,
             ),
         )
         with pytest.raises(manifest.ManifestError, match="unsafe_path"):
