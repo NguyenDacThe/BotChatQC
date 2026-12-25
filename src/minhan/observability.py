@@ -13,6 +13,8 @@ from uuid import UUID, uuid4, uuid5
 import httpx
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from minhan.intent import folded
+
 if TYPE_CHECKING:
     from minhan.chat import ChatReply
     from minhan.domain import AuthorizedScope, Evidence
@@ -30,6 +32,7 @@ class Turn:
     start: int = field(default_factory=time_ns)
     clock: int = field(default_factory=monotonic_ns)
     stage: str = "authentication"
+    queries: int = 0
     spans: list[tuple[str, int, int]] = field(default_factory=list)
     metadata: dict[str, object] = field(
         default_factory=lambda: dict(
@@ -40,6 +43,8 @@ class Turn:
             kb_version="UNKNOWN",
             acl_version="UNKNOWN",
             response_type="error",
+            evidence_validation="NOT_RUN",
+            retrieval_calls=0,
         )
     )
 
@@ -50,6 +55,30 @@ class Turn:
         begin = self.spans[-1][2] if self.spans else self.start
         self.spans.append((self.stage, begin, end))
         self.stage = name
+
+    def query(self, question: str) -> None:
+        # Never copy user strings. A small controlled vocabulary allows QC to
+        # distinguish subqueries without collecting names, secrets or numbers.
+        value = " " + folded(question) + " "
+        topics = (
+            "nghi phep",
+            "cong tac",
+            "tam ung",
+            "luu tru",
+            "moi dem",
+            "ngay",
+            "chi phi",
+            "luong",
+            "phu cap",
+            "bao mat",
+            "hieu luc",
+        )
+        self.metadata[f"query_{self.queries + 1}"] = {
+            "length": len(question),
+            "topics": [topic for topic in topics if f" {topic} " in value],
+        }
+        self.queries += 1
+        self.metadata["retrieval_calls"] = self.queries
 
     def scope(self, scope: "AuthorizedScope | None") -> None:
         self.metadata["acl"] = "SCOPED" if scope else "DENIED"
@@ -72,7 +101,10 @@ class Turn:
 
     def result(self, reply: "ChatReply") -> None:
         self.metadata.update(
-            response_type=reply.status, citations=[c.citation_id.hex for c in reply.citations]
+            response_type=reply.status,
+            citations=[c.citation_id.hex for c in reply.citations],
+            answer_length=len(reply.answer),
+            answer_kind="SOURCED" if reply.citations else "TEMPLATE",
         )
         if reply.citations:
             self.metadata["acl"] = "REAUTHORIZED"
@@ -81,7 +113,14 @@ class Turn:
         self.mark("")
         if status >= 400:
             self.metadata.update(response_type="error", failed_stage=self.spans[-1][0])
-            for name in ("ranked", "scope_refs", "citations"):
+            for name in (
+                "ranked",
+                "scope_refs",
+                "citations",
+                "sources",
+                "answer_kind",
+                "answer_length",
+            ):
                 self.metadata.pop(name, None)
         self.metadata.update(
             request_id=str(self.request_id),
@@ -164,14 +203,37 @@ async def send(client: httpx.AsyncClient, turn: Turn) -> None:
         json=turn.payload(),
         headers={"x-langfuse-ingestion-version": "4"},
     )
-    if response.status_code != 200 or response.json() != {}:
+    if response.status_code != 200:
         raise ValueError("trace not acknowledged")
+    receipt = response.json()
+    if receipt == {}:
+        return
+    # Self-hosted 4.105.0 returns a queue receipt. It contains sensitive
+    # fields, so never attach it to telemetry or include it in an exception.
+    match receipt:
+        case {
+            "name": "otel-ingestion-job",
+            "id": str(job),
+            "data": {
+                "name": "otel-ingestion-job",
+                "id": str(event),
+                "payload": {
+                    "ingestionVersion": "4",
+                    "authCheck": {"validKey": True, "scope": {"projectId": "minhan-qc"}},
+                },
+            },
+        } if (
+            job and event and not {"partialSuccess", "error", "failedReason"}.intersection(receipt)
+        ):
+            return
+    raise ValueError("trace not acknowledged")
 
 
 async def export(turn: Turn) -> None:
     try:
         async with asyncio.timeout(2), local_client() as client:
             await send(client, turn)
+        logger.info("request_id=%s langfuse=ACKNOWLEDGED", turn.request_id)
     except Exception:
         logger.warning("request_id=%s langfuse=UNAVAILABLE", turn.request_id)
 

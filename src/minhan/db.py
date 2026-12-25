@@ -52,7 +52,7 @@ from minhan.domain import (
 from minhan.manifest import GAZETTE, ORIGINAL, WORD
 from minhan.security import Account
 
-SCHEMA_REVISION = "0006_provisions"
+SCHEMA_REVISION = "0007_session_revoke"
 metadata = MetaData(
     naming_convention={
         "ix": "ix_%(table_name)s_%(column_0_name)s",
@@ -440,6 +440,7 @@ class PostgresRepository:
                 insert(sessions).values(
                     token_hash=token_hash,
                     user_id=principal.user_id,
+                    created_at=func.clock_timestamp(),
                     expires_at=expires_at,
                 )
             )

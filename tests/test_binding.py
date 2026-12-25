@@ -1,4 +1,5 @@
 import asyncio
+from dataclasses import replace
 from uuid import uuid4
 
 import httpx
@@ -13,9 +14,25 @@ from minhan.main import create_app
 from minhan.ragflow import verify_documents
 from scripts.seed_personas import seed
 from tests.helpers import AS_OF, PASSWORD, QUESTION, permitted
+from tests.test_api import BODY, HEADERS, authenticated_repo, client_for
 from tests.test_postgres import fixture_corpus, migrate
 
 pytestmark = pytest.mark.security
+
+
+async def test_duplicate_authorization_is_ambiguous() -> None:
+    async with client_for(authenticated_repo()) as client:
+        response = await client.post(
+            "/api/v1/chat",
+            json=BODY,
+            headers=[*HEADERS.items(), ("Authorization", "Bearer invalid")],
+        )
+    assert response.status_code == 401
+
+
+def test_boolean_epoch_is_not_a_version() -> None:
+    with pytest.raises(ServiceError, match="stale_scope"):
+        replace(permitted(), epoch=True)
 
 
 @pytest.mark.integration

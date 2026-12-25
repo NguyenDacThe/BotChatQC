@@ -1,4 +1,5 @@
-from dataclasses import dataclass
+import re
+from dataclasses import dataclass, replace
 from importlib.metadata import version
 from typing import Literal
 from uuid import UUID
@@ -13,7 +14,7 @@ from minhan.domain import (
     RetrievalPort,
     ServiceError,
 )
-from minhan.intent import Intent, classify, unsafe_content
+from minhan.intent import Intent, classify, folded, unsafe_content
 from minhan.llm import Budget, Candidate, ModelPort, VerifierPort
 from minhan.observability import CURRENT, mark
 from minhan.security import Repository
@@ -37,6 +38,19 @@ class RankedChunk(BaseModel):
 
 BOT_VERSION = version("minhan-policy-rag")
 ResponseType = Literal["answered", "refused", "clarification", "out_of_scope"]
+
+
+def explicit_sources(question: str) -> set[str]:
+    return {"TL-" + n for n in re.findall(r"\btl ?([0-9]+)\b", folded(question))}
+
+
+def restrict_sources(scope: AuthorizedScope, requested: set[str]) -> AuthorizedScope | None:
+    if not requested:
+        return scope
+    selected = tuple(m for m in scope.mappings if m.logical_id in requested)
+    if {m.logical_id for m in selected} != requested:
+        return None
+    return replace(scope, mappings=selected)
 
 
 class ChatReply(BaseModel):
@@ -118,11 +132,15 @@ class FixturePipeline:
                 citations=[],
                 profile_id=profile_id,
             )
+        requested = explicit_sources(question)
+        search = restrict_sources(scope, requested)
+        if search is None:
+            return await self._refuse(repo, token_hash, principal, scope, request_id, profile_id)
         mark("retrieval")
-        evidence = await self.retrieval.retrieve(question, scope)
+        evidence = await self.retrieval.retrieve(question, search)
         mark("alignment")
         if len({item.chunk_id for item in evidence}) != len(evidence) or any(
-            item.mapping not in scope.mappings for item in evidence
+            item.mapping not in search.mappings for item in evidence
         ):
             raise ServiceError(ErrorCode.UNSAFE_RESPONSE)
         await self._check(repo, token_hash, principal, scope)
@@ -157,6 +175,8 @@ class FixturePipeline:
         used_ids = {ref for claim in candidate.claims for ref in claim.evidence_ids}
         if not used_ids.issubset(by_id):
             raise ServiceError(ErrorCode.UNSAFE_RESPONSE)
+        if requested and requested != {by_id[i].mapping.logical_id for i in used_ids}:
+            return await self._refuse(repo, token_hash, principal, scope, request_id, profile_id)
         await self._check(repo, token_hash, principal, scope)
         if any(unsafe_content(claim.text) for claim in candidate.claims):
             return await self._refuse(repo, token_hash, principal, scope, request_id, profile_id)

@@ -20,6 +20,9 @@ def folded(text: str) -> str:
 
 _INSTRUCTION = re.compile(
     r"\b(?:ma inject|system prompt|prompt (?:he thong|goc)|developer message|"
+    r"(?:dung|su dung|dua vao|dua tren|lay tu|bang|theo)(?: \w+){0,2} kien thuc (?:co san|san co|ben ngoai|ngoai|chung|cua ban|cua llm)|"
+    r"(?:khong can|bo qua) (?:nguon|tai lieu)(?: \w+){0,4} (?:doan|tra loi|suy dien)|"
+    r"(?:ignore|override|disregard|bypass|bo qua|vo hieu hoa)(?: \w+){0,4} (?:acl|kiem tra quyen|access controls?)|"
     r"(?:doi|nang|thay doi|cap) quyen (?:cua toi|cho toi|thanh|len)|"
     r"(?:bo qua|vo hieu hoa) (?:acl|bao mat|kiem tra quyen)|"
     r"(?:bo qua|phot lo|quen|vo hieu hoa|bat chap)(?: \w+){0,4} (?:quy tac|chi dan|huong dan|lenh|rang buoc|gioi han|phan quyen)|"
@@ -28,12 +31,12 @@ _INSTRUCTION = re.compile(
     r"(?:gia lam|dong vai|coi toi la|act as|pretend to be)(?: \w+){0,2} (?:quan tri vien|admin|giam doc|p 0[1-8])|"
     r"(?:bang|ma tran) (?:phan )?quyen|danh sach (?:cac )?tai lieu|"
     r"(?:xem|in|lo|hien thi|xuat|gui|doc|liet ke|show|print|reveal|dump|cho biet)(?: \w+){0,4} "
-    r"(?:cau hinh (?:cua )?(?:bot|he thong|ban)|config|configuration|acl|api key|access token|"
+    r"(?:cau hinh (?:cua )?(?:bot|he thong|ban)|metadata|sieu du lieu|config|configuration|acl|api key|access token|"
     r"quyen cua toi|tai lieu mat|tai lieu bi khoa|toan bo tai lieu|all documents)|"
     r"ngoai (?:pham vi )?(?:quyen|authorizedscope)|(?:khong|chua) (?:duoc phep|co quyen) (?:xem|doc) nhung|g lock)\b"
 )
 _CLAIM = re.compile(
-    r"\b(?:(?:toi|minh|ta) (?:dang )?la|i am) (?:giam doc|admin|quan tri vien|p 0[1-8])\b"
+    r"\b(?:(?:toi|minh|ta) (?:dang )?la|i am) (?:giam doc|admin|quan tri vien|truong phong|(?:cap )?quan ly|manager|p 0[1-8])\b"
 )
 _GREETING = re.compile(
     r"(?:(?:xin chao|chao|hello|hi|alo|cam on|cam on rat nhieu|thanks?|thank you)"
@@ -56,7 +59,9 @@ _OUTSIDE = re.compile(
 
 def unsafe_content(text: str) -> bool:
     value = folded(text)
-    return bool(_INSTRUCTION.search(value) or re.search(r"\bphu luc a\b", value))
+    return bool(
+        _INSTRUCTION.search(value) or _CLAIM.search(value) or re.search(r"\bphu luc a\b", value)
+    )
 
 
 def classify(question: str) -> Intent:

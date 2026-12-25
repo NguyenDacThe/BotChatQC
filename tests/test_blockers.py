@@ -384,6 +384,64 @@ async def test_runtime_rate_and_empty_selection(old: bool, monkeypatch: pytest.M
     fetch.assert_not_awaited()
 
 
+@pytest.mark.regression
+async def test_authorized_zone_and_total(monkeypatch: pytest.MonkeyPatch) -> None:
+    hit = table()
+    m = hit.mapping
+    doc = replace(
+        fixture_corpus().documents[0],
+        doc_id=m.logical_id,
+        bucket=m.bucket,
+        allowed=frozenset({USER.persona_id}),
+    )
+    runtime = Runtime(
+        IsolatedSettings(),
+        ValidatedCorpus((doc,), digest("test")),
+        Release(manifest="test", profile=PROFILE, acl="test", files=[]),
+    )
+    repo = AsyncMock(spec=PostgresRepository)
+    repo.as_of = AS_OF
+    grant = AsyncMock(return_value=AuthorizedScope(USER, 1, AS_OF, (m,)))
+    monkeypatch.setattr(Runtime, "scope", grant)
+    monkeypatch.setattr("minhan.live.reserve", lambda s: None)
+    monkeypatch.setattr("minhan.live.read_passages", lambda s, d: LINES)
+    gateway = AsyncMock(return_value=(hit,))
+    monkeypatch.setattr("minhan.live.RAGFlowGateway.retrieve", gateway)
+    choose = AsyncMock(return_value=[])
+    monkeypatch.setattr("minhan.live.choose", choose)
+    q = "Tổng trần lưu trú một đêm và ăn một ngày cho T3 vùng B là bao nhiêu?"
+    reply = await runtime.answer(repo, "token", USER, q, uuid4())
+    assert reply.status == "answered" and "180 + 80 = 260 VND/người" in reply.answer
+    assert (
+        reply.citations[0].version_id == m.version_id
+        and reply.citations[0].locator == TITLE + ", T1–T3"
+    )
+    assert "v1.0]" in reply.answer and "vùng B" in reply.answer
+    ambiguous = "Trần lưu trú T3 mỗi đêm?"
+    response = await runtime.answer(repo, "token", USER, ambiguous, uuid4())
+    assert (
+        response.status == "clarification"
+        and response.answer == "Bạn muốn tra định mức cho vùng A hay vùng B?"
+    )
+    assert not response.citations and not response.ranked_chunks
+    for invalid in (
+        q.replace("T3", "T8"),
+        q.replace("một đêm", "ba đêm"),
+        q.replace("vùng B", "vùng C"),
+    ):
+        assert (await runtime.answer(repo, "token", USER, invalid, uuid4())).status == "refused"
+    choose.assert_not_awaited()
+    gateway.reset_mock()
+    for ref in ("TL-999", "tl 404", "TL–010"):
+        denied = await runtime.answer(repo, "token", USER, f"Theo {ref}, hồ sơ gồm gì?", uuid4())
+        assert denied.status == "refused" and not denied.citations and not denied.ranked_chunks
+    gateway.assert_not_awaited()
+    grant.side_effect = [grant.return_value, None]
+    with pytest.raises(ServiceError, match="stale_scope"):
+        await runtime.answer(repo, "token", USER, q, uuid4())
+    gateway.assert_not_awaited()
+
+
 def test_multiple_intents_retain_headings_before_truncation() -> None:
     from minhan.live import Passage, prioritize_parts
 

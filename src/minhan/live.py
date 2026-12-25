@@ -16,7 +16,7 @@ import httpx
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from sqlalchemy import select
 
-from minhan.chat import ChatReply, Citation, RankedChunk, route
+from minhan.chat import ChatReply, Citation, RankedChunk, explicit_sources, restrict_sources, route
 from minhan.config import Settings
 from minhan.db import PostgresRepository, acl, documents, ingestion_jobs, mappings, policy, versions
 from minhan.domain import (
@@ -35,7 +35,13 @@ from minhan.legal_intent import internal_subject, supports_question
 from minhan.manifest import ValidatedCorpus, ValidatedDocument, validate
 from minhan.observability import CURRENT
 from minhan.observability import mark as trace_stage
-from minhan.ragflow import RAGFlowGateway, check_envelope, document_pages, read_json
+from minhan.ragflow import (
+    RAGFlowGateway,
+    check_envelope,
+    document_pages,
+    read_json,
+    reject_duplicate_keys,
+)
 from minhan.release import Release, select_versions, verify_provision
 from minhan.reserve import reserve
 from minhan.tables import Rate, aligned_rows
@@ -80,6 +86,45 @@ def paired_sources(parts: list[str]) -> dict[bool, str]:
 
 def focus_rates(question: str, choices: list[Passage]) -> tuple[list[Passage], bool]:
     """Resolve conflicts before context pruning. A model cannot override a rate."""
+    total = re.fullmatch(
+        r"(?:tính )?tổng (?:trần )?lưu trú (?:một|1) đêm và (?:phụ cấp )?ăn (?:một|1) ngày "
+        r"cho ([a-z]\d+) (?:ở )?vùng ([a-z])(?: là bao nhiêu)?[?.]?",
+        question,
+        re.I,
+    )
+    if total:
+        grade, zone = (s.upper() for s in total.groups())
+        # Both operands must be from the same unambiguous aligned source row.
+        rows = {
+            (p.evidence.mapping, p.locator, p.text): p
+            for p in choices
+            if any(grade in r.members and zone == r.zone for r in p.rates)
+        }
+        if len(rows) != 1:
+            return [], False
+        row = next(iter(rows.values()))
+        rates = [r for r in row.rates if grade in r.members and r.zone == zone]
+        if len(rates) != 2 or any(r.unit != "VND/người" for r in rates):
+            return [], False
+        night, day = sorted(rates, key=lambda r: r.period != "đêm")
+        if (
+            (night.period, day.period) != ("đêm", "ngày")
+            or night.band != day.band
+            or night.item.casefold() not in {"lưu trú", "trần lưu trú"}
+            or day.item.casefold() not in {"ăn", "phụ cấp ăn"}
+        ):
+            return [], False
+        amount = sum(int(r.amount.replace(".", "")) for r in rates)
+        rendered = f"{amount:,}".replace(",", ".")
+        explanation = f"{night.render()} {day.render()} Tổng hai định mức: {night.amount} + {day.amount} = {rendered} VND/người."
+        return [
+            replace(
+                row,
+                text=explanation + " " + row.text,
+                cells="",
+                locator=f"{row.locator}, {night.band}",
+            )
+        ], True
     matches = {
         (p.evidence.mapping, p.locator, r): p
         for p in choices
@@ -96,6 +141,29 @@ def focus_rates(question: str, choices: list[Passage]) -> tuple[list[Passage], b
     if rate.single_lookup(question) and ("cũ" not in question.casefold() or OLD.search(question)):
         return [exact], True
     return [exact, *rest], False
+
+
+def clarify_zone(question: str, choices: list[Passage]) -> str | None:
+    """Ask only for a missing zone with two distinct authorized rates."""
+    if re.search(r"\bvùng\b", question, re.I):
+        return None
+    prompt = question.rstrip(" ?.!")
+    candidates = {
+        (p.evidence.mapping, p.locator, r)
+        for p in choices
+        for r in p.rates
+        if r.single_lookup(f"{prompt} vùng {r.zone}")
+    }
+    if len(candidates) != 2:
+        return None
+    (m, a, x), (n, b, y) = sorted(candidates, key=lambda entry: entry[2].zone)
+    if (
+        (m, a, x.band, x.item, x.period, x.unit) != (n, b, y.band, y.item, y.period, y.unit)
+        or x.zone == y.zone
+        or x.amount == y.amount
+    ):
+        return None
+    return f"Bạn muốn tra định mức cho vùng {x.zone} hay vùng {y.zone}?"
 
 
 def prioritize_parts(choices: list[Passage], parts: list[str]) -> list[Passage]:
@@ -240,6 +308,7 @@ async def choose(s: Settings, question: str, choices: list[Passage]) -> list[int
     ) as client:
         if turn := CURRENT.get():
             turn.metadata["model_usage"] = "UNKNOWN"
+            turn.metadata["llm_operation"] = "SELECT_PASSAGES"
         async with client.stream(
             "POST",
             "chat/completions",
@@ -275,6 +344,8 @@ async def choose(s: Settings, question: str, choices: list[Passage]) -> list[int
         ) as response:
             obj = await read_json(response, 64000)
     try:
+        if not isinstance(obj, dict):
+            raise ValueError
         usage = obj.get("usage", {})
         if isinstance(usage, dict):
             inp, out = usage.get("prompt_tokens"), usage.get("completion_tokens")
@@ -283,11 +354,13 @@ async def choose(s: Settings, question: str, choices: list[Passage]) -> list[int
         [answer] = obj["choices"]
         if answer["finish_reason"] != "stop":
             raise ValueError
-        selected = Selection.model_validate_json(answer["message"]["content"]).selected
+        selected = Selection.model_validate(
+            json.loads(answer["message"]["content"], object_pairs_hook=reject_duplicate_keys)
+        ).selected
         if any(i < 0 or i >= len(choices) for i in selected) or len(set(selected)) != len(selected):
             raise ValueError
         return selected
-    except (ValidationError, ValueError, KeyError, TypeError):
+    except (ValidationError, ValueError, KeyError, TypeError, RecursionError):
         raise ServiceError(ErrorCode.UNSAFE_RESPONSE) from None
 
 
@@ -574,18 +647,28 @@ class Runtime:
             r"\b(?:năm |ngày |\d{1,2}[/.-]\d{1,2}[/.-])(?:19|20)\d{2}\b", question_clean, re.I
         ):  # No point-in-time selection in v0.
             return refusal
+        requested = explicit_sources(question)
+        search = restrict_sources(scope, requested)
+        if not search:
+            if turn:
+                turn.metadata["guardrail"] = "REFUSE"
+            return refusal
         mark("reservation")
         await asyncio.to_thread(reserve, self.settings)
+        if scope != await self.scope(repo, token, user, old):
+            raise ServiceError(ErrorCode.STALE_SCOPE)
         mark("retrieval")
         gateway = RAGFlowGateway(self.settings, release=self.release)
-        evidence = await gateway.retrieve(question, scope)
+        evidence = await gateway.retrieve(question, search)
         mark("alignment")
+        if scope != await self.scope(repo, token, user, old):
+            raise ServiceError(ErrorCode.STALE_SCOPE)
         documents = select_versions(self.corpus, repo.as_of, old, self.release)
 
         async def resolve(e: Evidence, d: ValidatedDocument) -> list[Passage]:
             if (
-                not scope
-                or e.mapping not in scope.mappings
+                not search
+                or e.mapping not in search.mappings
                 or d.bucket == "G-LOCK"
                 or user.persona_id not in d.allowed
                 or e.mapping.bucket != d.bucket
@@ -646,7 +729,7 @@ class Runtime:
                 and not any("<table" in e.excerpt for e in same)
                 and documents[first.mapping.logical_id].kind == "SYNTHETIC_INTERNAL"
             ):
-                extra.extend(await gateway.neighbors(scope, first, tables=True))
+                extra.extend(await gateway.neighbors(search, first, tables=True))
             # Keep the original top five for QC. Search only a missing source
             # type, using the same authorized scope and the usual reservation.
             queries = parts[-2:] if multi else []
@@ -660,7 +743,9 @@ class Runtime:
                     if scope != await self.scope(repo, token, user, old):
                         raise ServiceError(ErrorCode.STALE_SCOPE)
                     await asyncio.to_thread(reserve, self.settings)
-                    hits = await gateway.retrieve(part, scope)
+                    if scope != await self.scope(repo, token, user, old):
+                        raise ServiceError(ErrorCode.STALE_SCOPE)
+                    hits = await gateway.retrieve(part, search)
                     for hit in hits[:4]:
                         extra.append(hit)
                         focus[hit] = part
@@ -681,7 +766,7 @@ class Runtime:
                 if scope != await self.scope(repo, token, user, old):
                     raise ServiceError(ErrorCode.STALE_SCOPE)
                 expanded.add(hit.mapping)
-                for neighbor in await gateway.neighbors(scope, hit, tables=False):
+                for neighbor in await gateway.neighbors(search, hit, tables=False):
                     extra.append(neighbor)
                     if hit in focus:
                         focus.setdefault(neighbor, focus[hit])
@@ -695,6 +780,11 @@ class Runtime:
         if scope != await self.scope(repo, token, user, old):
             raise ServiceError(ErrorCode.STALE_SCOPE)
         mark("ranking")
+        if not old and (clarification := clarify_zone(question_clean, choices)):
+            if turn:
+                turn.metadata["guardrail"] = "CLARIFY"
+            mark("render")
+            return refusal.model_copy(update={"status": "clarification", "answer": clarification})
         choices, direct = focus_rates(question_clean, choices)
         if re.search(r"\b(?:lưu trú|phụ cấp ăn)\b", question, re.I) and re.search(
             r"\b(?:trần|định mức|bao nhiêu)\b", question, re.I
@@ -754,7 +844,7 @@ class Runtime:
             return refusal
         if scope != await self.scope(repo, token, user, old):
             raise ServiceError(ErrorCode.STALE_SCOPE)
-        mark("generation")
+        mark("calculation_or_lookup" if direct else "generation")
         indices = [0] if direct else await choose(self.settings, question, choices)
         mark("verification")
         if scope != await self.scope(repo, token, user, old):
@@ -796,6 +886,18 @@ class Runtime:
             )
         if any(unsafe_content(text) for text in texts):
             return refusal
+        if requested and requested != {c.doc_id for c in citations}:
+            return refusal
+        if turn:
+            turn.metadata["sources"] = [
+                dict(
+                    citation=c.citation_id.hex,
+                    chunk_ref=uuid5(trace, choices[i].evidence.chunk_id).hex,
+                    document_ref=uuid5(trace, choices[i].evidence.mapping.document_id).hex,
+                    version_ref=uuid5(trace, str(c.version_id)).hex,
+                )
+                for c, i in zip(citations, indices, strict=True)
+            ]
         return ChatReply(
             request_id=trace,
             status="answered",

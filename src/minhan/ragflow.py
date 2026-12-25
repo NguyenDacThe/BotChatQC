@@ -10,7 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from minhan.config import RAGFLOW_TAG, Settings
 from minhan.domain import AuthorizedScope, ErrorCode, Evidence, ProviderError, ServiceError
 from minhan.kb import digest
-from minhan.observability import mark
+from minhan.observability import CURRENT, mark
 from minhan.release import Release
 
 ID = Annotated[str, Field(min_length=1, max_length=128, pattern=r"^[a-zA-Z0-9_-]+$")]
@@ -73,7 +73,7 @@ def check_envelope(body: Any) -> None:
         raise ProviderError(ErrorCode.UPSTREAM_ERROR)
 
 
-def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+def reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     result: dict[str, Any] = {}
     for key, value in pairs:
         if key in result:
@@ -106,7 +106,7 @@ async def read_json(response: httpx.Response, limit: int) -> Any:
         if len(payload) > limit:
             raise ServiceError(ErrorCode.UNSAFE_RESPONSE)
     try:
-        return json.loads(payload, object_pairs_hook=_reject_duplicate_keys)
+        return json.loads(payload, object_pairs_hook=reject_duplicate_keys)
     except (ValueError, RecursionError):
         raise ServiceError(ErrorCode.UNSAFE_RESPONSE) from None
 
@@ -124,6 +124,7 @@ async def document_pages(
             total = data["total"]
         if (
             type(total) is not int
+            or type(data["total"]) is not int
             or not 0 <= total <= 1000
             or total != data["total"]
             or not isinstance(batch, list)
@@ -364,6 +365,10 @@ class RAGFlowGateway:
             "use_kg": False,
         }
         mark("retrieval")
+        turn = CURRENT.get()
+        if turn:
+            turn.query(question)
+            turn.metadata["evidence_validation"] = "PENDING"
         try:
             async with asyncio.timeout(self.settings.dependency_timeout_seconds):
                 async with (
@@ -382,6 +387,8 @@ class RAGFlowGateway:
                     evidence = validate_response(body, scope, self.release)
                     if self.release:
                         await verify_documents(client, evidence)
+                    if turn:
+                        turn.metadata["evidence_validation"] = "VALIDATED" if evidence else "EMPTY"
         except (TimeoutError, httpx.TimeoutException):
             raise ServiceError(ErrorCode.TIMEOUT) from None
         except httpx.HTTPError:
