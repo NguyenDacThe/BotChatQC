@@ -16,7 +16,6 @@ from minhan.domain import (
 )
 from minhan.intent import (
     Intent,
-    classify,
     folded,
     independent_questions,
     policy_question,
@@ -25,6 +24,7 @@ from minhan.intent import (
 from minhan.llm import Budget, Candidate, ModelPort, VerifierPort
 from minhan.observability import CURRENT, mark
 from minhan.security import Repository
+from minhan.semantic import QueryPlan
 
 
 class Citation(BaseModel):
@@ -99,9 +99,9 @@ class ChatReply(BaseModel):
         return self.status
 
 
-def route(question: str, request_id: UUID, profile_id: str) -> ChatReply | None:
+def route(question: str | QueryPlan, request_id: UUID, profile_id: str) -> ChatReply | None:
     mark("intent")
-    intent = classify(policy_question(question))
+    intent = (QueryPlan.parse(question) if isinstance(question, str) else question).intent
     mark("guardrail")
     if turn := CURRENT.get():
         turn.metadata.update(

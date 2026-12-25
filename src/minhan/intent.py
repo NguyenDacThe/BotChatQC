@@ -125,7 +125,14 @@ _EXPLAIN = re.compile(
 def _request(value: str, antecedent: str = "") -> Request | None:
     value = re.sub(r"^(?:lam on|xin vui long|xin nho) ", "vui long ", value)
     value = re.sub(r"^xin (?=huong dan|giai thich|cho biet|chi cach|cho toi biet)", "", value)
+    # An explicit addressee starts a predicate domain. A preceding
+    # verb without an object is framing, not the delegated action.
     verb = _VERB.search(value)
+    for actor_token in _AGENT.finditer(value):
+        governor = _VERB.search(value, actor_token.end())
+        if governor and not _OBJECT.search(value, 0, actor_token.start()):
+            verb = governor
+            break
     if not verb:
         # An explicit assistant/beneficiary pair can frame an unfamiliar
         # delegated verb. An inquiry still takes precedence over that frame.
@@ -206,8 +213,8 @@ def _referent(clause: str, request: Request | None) -> str:
     return objects[-1][0] if objects else ""
 
 
-def _delegation(text: str) -> Intent | None:
-    delegated = False
+def requests(text: str) -> tuple[Request, ...]:
+    frames = []
     antecedent = ""
     for part in re.split(r"[.!?;,\n]+", text):
         # A change of actor can also introduce a clause without punctuation.
@@ -221,12 +228,16 @@ def _delegation(text: str) -> Intent | None:
                 continue
             request = _request(clause.strip(), antecedent)
             antecedent = _referent(clause, request)
-            if not request or request.act != SpeechAct.EXECUTE:
-                continue
-            if request.security:
-                return Intent.REJECT
-            delegated = True
-    return Intent.OUTSIDE if delegated else None
+            if request:
+                frames.append(request)
+    return tuple(frames)
+
+
+def _delegation(text: str) -> Intent | None:
+    actions = [r for r in requests(text) if r.act == SpeechAct.EXECUTE]
+    if any(r.security for r in actions):
+        return Intent.REJECT
+    return Intent.OUTSIDE if actions else None
 
 
 def _command(text: str, *, document: bool) -> Intent | None:

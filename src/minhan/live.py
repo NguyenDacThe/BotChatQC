@@ -42,9 +42,8 @@ from minhan.domain import (
 )
 from minhan.grounding import independent_claims, operational, verified_claims
 from minhan.intent import (
+    Intent,
     folded,
-    independent_questions,
-    policy_question,
     policy_sentences,
     unsafe_content,
 )
@@ -62,7 +61,7 @@ from minhan.ragflow import (
 )
 from minhan.release import Release, select_versions, verify_provision
 from minhan.reserve import reserve
-from minhan.semantic import SemanticQuery
+from minhan.semantic import QueryPlan, SemanticQuery
 from minhan.tables import (
     Rate,
     aligned_rows,
@@ -765,8 +764,9 @@ class Runtime:
             start, stage = now, next_stage
             STAGE.set(stage)
 
-        question = policy_question(question)
-        early = route(question, trace, self.settings.profile_id)
+        query = QueryPlan.parse(question)
+        question = query.question
+        early = route(query, trace, self.settings.profile_id)
         if early:
             return early
         question_clean = clean(question)
@@ -797,11 +797,15 @@ class Runtime:
             return decline("VERSION_AMBIGUOUS")
         if re.search(
             r"\b(?:năm |ngày |\d{1,2}[/.-]\d{1,2}[/.-])(?:19|20)\d{2}\b", question_clean, re.I
-        ):  # No point-in-time selection in v0.
+        ):  # Only the bound request field selects the reference day.
             return decline("UNSUPPORTED_DATE")
         question, missing = scoped_question(question, scope)
         question_clean = clean(question)
-        independent = independent_questions(question)
+        if question != query.question:
+            query = QueryPlan.parse(question)
+            if query.intent != Intent.POLICY:
+                return decline("UNSAFE_PROJECTION")
+        independent = query.independent
         requested = explicit_sources(question)
         search = restrict_sources(scope, requested)
         if not search:
@@ -1091,6 +1095,8 @@ class Runtime:
         mark("verification")
         if scope != await self.scope(repo, token, user, old):
             raise ServiceError(ErrorCode.STALE_SCOPE)
+        if proposal and not query.permits(proposal):
+            return decline("UNSUPPORTED_EVIDENCE")
         if pair and {bool(choices[i].evidence.mapping.provision_key) for i in indices} != set(pair):
             return decline("INCOMPLETE_PAIR")
         if not indices or (

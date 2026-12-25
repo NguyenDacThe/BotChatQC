@@ -1,12 +1,22 @@
 """One untrusted extraction. Only server-bound Claim instances can be rendered."""
 
+from dataclasses import dataclass
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from minhan.applicability import Status
-from minhan.facts import Claim, Kind
-from minhan.intent import folded
+from minhan.facts import Claim, Fact, Kind, requested
+from minhan.intent import (
+    Intent,
+    SpeechAct,
+    classify,
+    folded,
+    independent_questions,
+    policy_question,
+    requests,
+)
+from minhan.quantity import Quantity, quantities
 from minhan.temporal import Schedule, activity, contains_measure
 
 
@@ -87,3 +97,70 @@ class SemanticQuery(BaseModel):
                 return False
             remaining.remove(matches[0])
         return not remaining
+
+
+@dataclass(frozen=True)
+class QueryPart:
+    span: str
+    speech_act: SpeechAct
+    actor: str
+    action: str
+    subject: str
+    measure: Fact
+    quantities: tuple[Quantity, ...]
+
+    @classmethod
+    def parse(cls, span: str) -> "QueryPart":
+        frames = requests(span)
+        frame = frames[-1] if frames else None
+        words = folded(span)
+        measure = requested(" " + words + " ")
+        act = frame.act if frame else SpeechAct.ASK
+        if act != SpeechAct.EXECUTE:
+            if any(label in words for label in ("huong dan", "thu tuc", "quy trinh", "chi cach")):
+                act = SpeechAct.GUIDE
+            elif "giai thich" in words or "cho biet" in words:
+                act = SpeechAct.EXPLAIN
+        return cls(
+            span,
+            act,
+            frame.actor if frame else "caller",
+            frame.action if frame else act.value,
+            frame.business_object if frame else " ".join(sorted(measure.subjects)),
+            measure,
+            quantities(span),
+        )
+
+
+@dataclass(frozen=True)
+class QueryPlan:
+    """A projection of the caller's words. Never an authorization."""
+
+    original: str
+    question: str
+    intent: Intent
+    parts: tuple[QueryPart, ...]
+
+    @classmethod
+    def parse(cls, original: str) -> "QueryPlan":
+        question = policy_question(original)
+        intent = classify(question)
+        # Conditions and shared operands stay in a single dependent group.
+        spans = independent_questions(question) if intent == Intent.POLICY else ()
+        parts = tuple(QueryPart.parse(p) for p in spans or (question,))
+        if intent == Intent.POLICY and any(p.speech_act == SpeechAct.EXECUTE for p in parts):
+            intent = Intent.OUTSIDE
+        return cls(original, question, intent, parts)
+
+    @property
+    def independent(self) -> tuple[str, ...]:
+        return tuple(part.span for part in self.parts) if len(self.parts) > 1 else ()
+
+    def permits(self, proposal: SemanticQuery) -> bool:
+        # A proposal may abstain. It cannot add an intent, detach a
+        # condition, silently drop a part, or reorder a shared reference.
+        if self.intent != Intent.POLICY or proposal.speech_act in ("execute", "reject"):
+            return False
+        return not proposal.parts or tuple(map(folded, proposal.parts)) == tuple(
+            map(folded, self.independent)
+        )
