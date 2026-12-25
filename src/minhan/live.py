@@ -16,7 +16,15 @@ import httpx
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from sqlalchemy import select
 
-from minhan.chat import ChatReply, Citation, RankedChunk, explicit_sources, restrict_sources, route
+from minhan.chat import (
+    ChatReply,
+    Citation,
+    RankedChunk,
+    SearchProof,
+    explicit_sources,
+    restrict_sources,
+    route,
+)
 from minhan.config import Settings
 from minhan.db import PostgresRepository, acl, documents, ingestion_jobs, mappings, policy, versions
 from minhan.domain import (
@@ -29,6 +37,7 @@ from minhan.domain import (
     Principal,
     ServiceError,
 )
+from minhan.grounding import verified_selection
 from minhan.intent import unsafe_content
 from minhan.kb import EMBEDDING, clean, digest, passages, plain, source
 from minhan.legal_intent import internal_subject, supports_question
@@ -229,7 +238,14 @@ def options(evidence: Evidence, lines: list[str]) -> list[Passage]:
                 and len(body) <= 1000
                 and not unsafe_content(lines[sections[-1]] + " " + body)
             ):
-                choices.append(Passage(evidence, lines[sections[-1]].split(".")[0], body))
+                choices.append(
+                    Passage(
+                        evidence,
+                        lines[sections[-1]].split(".")[0],
+                        body,
+                        heading=lines[sections[-1]],
+                    )
+                )
             if end + 3 < len(lines):
                 title, header = lines[end + 1 : end + 3]
                 if title not in raw or len(title) >= 100 or unsafe_content(title + " " + header):
@@ -637,24 +653,35 @@ class Runtime:
             citations=[],
             profile_id=self.settings.profile_id,
         )
-        if (
-            not scope
-            or ("cũ" in question_clean.casefold() and not old)
-            or (old and re.search("hiện hành|hiện tại|mới nhất", question, re.I))
-        ):
+
+        def decline(reason: str) -> ChatReply:
+            if turn:
+                turn.decision(reason)
             return refusal
+
+        if not scope:
+            return decline("NO_AUTHORIZED_SCOPE")
+        if ("cũ" in question_clean.casefold() and not old) or (
+            old and re.search("hiện hành|hiện tại|mới nhất", question, re.I)
+        ):
+            return decline("VERSION_AMBIGUOUS")
         if re.search(
             r"\b(?:năm |ngày |\d{1,2}[/.-]\d{1,2}[/.-])(?:19|20)\d{2}\b", question_clean, re.I
         ):  # No point-in-time selection in v0.
-            return refusal
+            return decline("UNSUPPORTED_DATE")
         requested = explicit_sources(question)
         search = restrict_sources(scope, requested)
         if not search:
-            if turn:
-                turn.metadata["guardrail"] = "REFUSE"
-            return refusal
+            return decline("SOURCE_OUTSIDE_SCOPE")
+        refusal._proof = SearchProof(search, old, self.release.fingerprint, self.release.acl)
         mark("reservation")
-        await asyncio.to_thread(reserve, self.settings)
+
+        async def reserve_call() -> None:
+            await asyncio.to_thread(reserve, self.settings)
+            if turn:
+                turn.reserved(self.settings.call_reserve_usd)
+
+        await reserve_call()
         if scope != await self.scope(repo, token, user, old):
             raise ServiceError(ErrorCode.STALE_SCOPE)
         mark("retrieval")
@@ -742,7 +769,7 @@ class Runtime:
                         continue
                     if scope != await self.scope(repo, token, user, old):
                         raise ServiceError(ErrorCode.STALE_SCOPE)
-                    await asyncio.to_thread(reserve, self.settings)
+                    await reserve_call()
                     if scope != await self.scope(repo, token, user, old):
                         raise ServiceError(ErrorCode.STALE_SCOPE)
                     hits = await gateway.retrieve(part, search)
@@ -779,10 +806,24 @@ class Runtime:
             choices.extend(await resolve(e, d))
         if scope != await self.scope(repo, token, user, old):
             raise ServiceError(ErrorCode.STALE_SCOPE)
+        if turn:
+            turn.metadata["expansion"] = [
+                turn.evidence(e) for e in dict.fromkeys(extra) if e not in evidence
+            ]
+        if not evidence:
+            return decline("NO_HITS")
         mark("ranking")
         if not old and (clarification := clarify_zone(question_clean, choices)):
             if turn:
-                turn.metadata["guardrail"] = "CLARIFY"
+                turn.decision("AMBIGUOUS_ZONE")
+                turn.metadata["sources"] = [
+                    turn.evidence(p.evidence, p.locator)
+                    for p in choices
+                    if any(
+                        r.single_lookup(f"{question_clean.rstrip(' ?.!')} vùng {r.zone}")
+                        for r in p.rates
+                    )
+                ]
             mark("render")
             return refusal.model_copy(update={"status": "clarification", "answer": clarification})
         choices, direct = focus_rates(question_clean, choices)
@@ -802,9 +843,9 @@ class Runtime:
                     )
                 )
             ):
-                return refusal
+                return decline("RATE_MISMATCH")
         if not choices or (choices[0].rates and not direct and not multi):
-            return refusal
+            return decline("NO_ALIGNED_PASSAGE")
         terms = set(re.findall(r"\w+", question.casefold()))
         choices = [
             replace(p, title=documents[p.evidence.mapping.logical_id].title) for p in choices
@@ -832,7 +873,7 @@ class Runtime:
             if not unsafe_content(" ".join((p.title, p.heading, p.text, p.cells, p.locator)))
         ]
         if direct and choices[0] not in safe:
-            return refusal
+            return decline("UNSAFE_PASSAGE")
         choices = safe
         choices = list({(p.evidence.mapping, p.locator, p.text): p for p in choices}.values())
         choices.sort(key=lambda p: (bool(p.rates), relevance(p)), reverse=True)
@@ -841,7 +882,7 @@ class Runtime:
         while choices and sum(len(p.text) for p in choices) > self.settings.max_context_chars:
             choices.pop()
         if not choices:
-            return refusal
+            return decline("NO_SAFE_CONTEXT")
         if scope != await self.scope(repo, token, user, old):
             raise ServiceError(ErrorCode.STALE_SCOPE)
         mark("calculation_or_lookup" if direct else "generation")
@@ -849,13 +890,14 @@ class Runtime:
         mark("verification")
         if scope != await self.scope(repo, token, user, old):
             raise ServiceError(ErrorCode.STALE_SCOPE)
-        mark("render")
         if pair and {bool(choices[i].evidence.mapping.provision_key) for i in indices} != set(pair):
-            return refusal
+            return decline("INCOMPLETE_PAIR")
         if not indices or (
             choices[0].rates and not direct and (0 not in indices or len(indices) < 3)
         ):
-            return refusal
+            return decline("INSUFFICIENT_SELECTION")
+        if not verified_selection(question_clean, choices, indices, direct):
+            return decline("UNSUPPORTED_EVIDENCE")
         citations = []
         texts = []
         reviews = {f.law.key: f.law for f in self.release.files if f.law}
@@ -864,9 +906,9 @@ class Runtime:
             m = option.evidence.mapping
             if m.provision_key:
                 if not supports_question(reviews[m.provision_key], pair.get(True, question_clean)):
-                    return refusal
+                    return decline("PROVISION_MISMATCH")
             elif pair and not internal_subject(pair[False], option.heading + " " + option.text):
-                return refusal
+                return decline("SUBJECT_MISMATCH")
             d = documents[m.logical_id]
             expired = (
                 f" Hết hiệu lực từ {(d.effective_to + timedelta(days=1)):%d/%m/%Y}."
@@ -885,20 +927,20 @@ class Runtime:
                 )
             )
         if any(unsafe_content(text) for text in texts):
-            return refusal
+            return decline("UNSAFE_OUTPUT")
         if requested and requested != {c.doc_id for c in citations}:
-            return refusal
+            return decline("INCOMPLETE_SOURCES")
         if turn:
+            turn.decision("VERIFIED_LOOKUP" if direct else "VERIFIED_PASSAGES")
             turn.metadata["sources"] = [
                 dict(
                     citation=c.citation_id.hex,
-                    chunk_ref=uuid5(trace, choices[i].evidence.chunk_id).hex,
-                    document_ref=uuid5(trace, choices[i].evidence.mapping.document_id).hex,
-                    version_ref=uuid5(trace, str(c.version_id)).hex,
+                    **turn.evidence(choices[i].evidence, c.locator),
                 )
                 for c, i in zip(citations, indices, strict=True)
             ]
-        return ChatReply(
+        mark("render")
+        reply = ChatReply(
             request_id=trace,
             status="answered",
             answer="\n".join(texts),
@@ -906,6 +948,8 @@ class Runtime:
             profile_id=self.settings.profile_id,
             ranked_chunks=ranks,
         )
+        reply._proof = refusal._proof
+        return reply
 
 
 def read_passages(s: Settings, d: ValidatedDocument) -> list[str]:

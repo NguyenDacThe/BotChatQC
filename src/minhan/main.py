@@ -20,7 +20,14 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import async_sessionmaker
 from starlette.exceptions import HTTPException
 
-from minhan.chat import BOT_VERSION, ChatReply, FixturePipeline, route
+from minhan.chat import (
+    BOT_VERSION,
+    ChatReply,
+    FixturePipeline,
+    explicit_sources,
+    restrict_sources,
+    route,
+)
 from minhan.config import Settings
 from minhan.db import PostgresRepository, engine_for, request_trace
 from minhan.domain import NEUTRAL_REFUSAL, PERSONAS, ErrorCode, Persona, Principal, ServiceError
@@ -382,7 +389,9 @@ def create_app(
         turn = CURRENT.get()
         if turn:
             turn.metadata.update(
-                persona=access.principal.persona_id, query_length=len(body.question)
+                persona=access.principal.persona_id,
+                query_length=len(body.question),
+                question_redacted=turn.redact(body.question),
             )
             if runtime:
                 turn.metadata.update(
@@ -392,7 +401,7 @@ def create_app(
             reply = await answer(request, body, access)
             try:
                 await reauthorize(body, access, reply)
-            except ServiceError:
+            except (Exception, asyncio.CancelledError):
                 # The audit insert precedes this final check. Do not leave a
                 # successful outcome behind when publication is denied.
                 if isinstance(access.repo, PostgresRepository):
@@ -408,11 +417,21 @@ def create_app(
             return reply
 
     async def reauthorize(body: ChatRequest, access: Access, reply: ChatReply) -> None:
-        if (
-            (reply.citations or reply.ranked_chunks)
-            and runtime
-            and isinstance(access.repo, PostgresRepository)
+        if await access.repo.principal(access.token_hash) != access.principal:
+            raise ServiceError(ErrorCode.AUTH_REQUIRED)
+        proof = reply._proof
+        if runtime and (
+            proof or reply.citations or reply.ranked_chunks or reply.status == "clarification"
         ):
+            if (
+                not proof
+                or not isinstance(access.repo, PostgresRepository)
+                or proof.historical != historical(body.question)
+                or (proof.kb, proof.acl) != (runtime.release.fingerprint, runtime.release.acl)
+            ):
+                raise ServiceError(ErrorCode.STALE_SCOPE)
+            if turn := CURRENT.get():
+                turn.mark("reauthorization")
             # Recheck after the PostgreSQL trace transaction, before publishing evidence.
             current = await runtime.scope(
                 access.repo,
@@ -420,9 +439,12 @@ def create_app(
                 access.principal,
                 historical(body.question),
             )
-            if not current:
+            if (
+                not current
+                or restrict_sources(current, explicit_sources(body.question)) != proof.scope
+            ):
                 raise ServiceError(ErrorCode.STALE_SCOPE)
-            allowed_ids = {m.document_id for m in current.mappings}
+            allowed_ids = {m.document_id for m in proof.scope.mappings}
             records = {
                 f.record: f.version_id
                 for f in runtime.release.files
@@ -432,8 +454,8 @@ def create_app(
                 records.get(f"{c.doc_id}@{c.version}") != c.version_id for c in reply.citations
             ) or any(f"{r.doc_id}@{r.version}" not in records for r in reply.ranked_chunks):
                 raise ServiceError(ErrorCode.STALE_SCOPE)
-        elif await access.repo.principal(access.token_hash) != access.principal:
-            raise ServiceError(ErrorCode.AUTH_REQUIRED)
+            if await access.repo.principal(access.token_hash) != access.principal:
+                raise ServiceError(ErrorCode.AUTH_REQUIRED)
 
     async def answer(request: Request, body: ChatRequest, access: Access) -> ChatReply:
         if pipeline is None:

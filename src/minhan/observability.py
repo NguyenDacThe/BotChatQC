@@ -5,6 +5,7 @@ import json
 import logging
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from decimal import Decimal
 from pathlib import Path
 from time import monotonic_ns, time_ns
 from typing import TYPE_CHECKING, Any
@@ -33,6 +34,9 @@ class Turn:
     clock: int = field(default_factory=monotonic_ns)
     stage: str = "authentication"
     queries: int = 0
+    reservation: Decimal = Decimal(0)
+    reservations: int = 0
+    dispatches: list[dict[str, object]] = field(default_factory=list)
     spans: list[tuple[str, int, int]] = field(default_factory=list)
     metadata: dict[str, object] = field(
         default_factory=lambda: dict(
@@ -40,6 +44,10 @@ class Turn:
             cost="UNKNOWN",
             acl="NOT_CHECKED",
             guardrail="NOT_RUN",
+            intent_decision="NOT_RUN",
+            reservations=0,
+            reservation_usd=0,
+            retrieval_usage="NOT_CALLED",
             kb_version="UNKNOWN",
             acl_version="UNKNOWN",
             response_type="error",
@@ -56,7 +64,46 @@ class Turn:
         self.spans.append((self.stage, begin, end))
         self.stage = name
 
-    def query(self, question: str) -> None:
+    def decision(self, reason: str) -> None:
+        self.metadata.update(reason=reason, decision_stage=self.stage)
+
+    def reserved(self, amount: Decimal) -> None:
+        self.reservations += 1
+        self.reservation += amount
+        self.metadata.update(
+            reservations=self.reservations,
+            reservation_usd=float(self.reservation),
+        )
+
+    @staticmethod
+    def redact(text: str) -> str:
+        # Preserve order and repetitions of policy concepts only. Neither arbitrary
+        # words nor numbers are exported. QC joins exact REST pairs by request_id.
+        vocabulary = set(
+            (
+                "nghi phep nam ngay gio lam viec thoi han ngay dem thang luong cong tac "
+                "tai khoan quy dinh quy trinh ho so nop duyet khong chua du neu khi tru "
+                "cho noi bo nhan vien thu viec chinh thuc tai lieu thong tin tim thay "
+                "luu tru vung hay muc tran an phu cap tam ung chi phi hoa don vnd "
+                "bao nhieu mat khau bao mat hieu luc ban cu tong"
+            ).split()
+        )
+        return " ".join(word if word in vocabulary else "_" for word in folded(text).split()[:80])
+
+    def dispatch(self, scope: "AuthorizedScope", operation: str) -> None:
+        self.dispatches.append(
+            dict(
+                operation=operation,
+                datasets=sorted({uuid5(self.request_id, m.dataset_id).hex for m in scope.mappings}),
+                documents=sorted(uuid5(self.request_id, m.document_id).hex for m in scope.mappings),
+            )
+        )
+        self.metadata["dispatched"] = self.dispatches
+
+    def query(self, question: str, scope: "AuthorizedScope | None" = None) -> None:
+        if scope:
+            self.dispatch(scope, "SEARCH")
+        self.metadata["retrieval_usage"] = "UNKNOWN"
         # Never copy user strings. A small controlled vocabulary allows QC to
         # distinguish subqueries without collecting names, secrets or numbers.
         value = " " + folded(question) + " "
@@ -75,6 +122,7 @@ class Turn:
         )
         self.metadata[f"query_{self.queries + 1}"] = {
             "length": len(question),
+            "redacted": self.redact(question),
             "topics": [topic for topic in topics if f" {topic} " in value],
         }
         self.queries += 1
@@ -89,32 +137,65 @@ class Turn:
                 scope_refs=[uuid5(self.request_id, m.document_id).hex for m in scope.mappings],
             )
 
+    def evidence(self, e: "Evidence", locator: str | None = None) -> dict[str, str]:
+        refs = dict(
+            chunk_ref=uuid5(self.request_id, e.chunk_id).hex,
+            document_ref=uuid5(self.request_id, e.mapping.document_id).hex,
+            version_ref=uuid5(self.request_id, str(e.mapping.version_id)).hex,
+            logical_ref=uuid5(self.request_id, e.mapping.logical_id).hex,
+        )
+        if locator:
+            refs["locator_ref"] = uuid5(self.request_id, locator).hex
+        return refs
+
     def ranked(self, evidence: tuple["Evidence", ...]) -> None:
         self.metadata["ranked"] = [
             dict(
                 rank=i,
-                chunk_ref=uuid5(self.request_id, e.chunk_id).hex,
-                document_ref=uuid5(self.request_id, e.mapping.document_id).hex,
+                **self.evidence(e),
             )
             for i, e in enumerate(evidence[:5], 1)
         ]
 
     def result(self, reply: "ChatReply") -> None:
+        if "reason" not in self.metadata:
+            self.decision(
+                "INSUFFICIENT_EVIDENCE" if reply.status == "refused" else reply.status.upper()
+            )
         self.metadata.update(
+            final_decision={
+                "answered": "ANSWER",
+                "refused": "REFUSE",
+                "clarification": "CLARIFY",
+                "out_of_scope": "REDIRECT",
+            }[reply.status],
+            answer_redacted=self.redact(reply.answer),
             response_type=reply.status,
             citations=[c.citation_id.hex for c in reply.citations],
             answer_length=len(reply.answer),
-            answer_kind="SOURCED" if reply.citations else "TEMPLATE",
+            answer_kind="SOURCED"
+            if reply.citations or reply.status == "clarification"
+            else "TEMPLATE",
         )
-        if reply.citations:
+        if reply.citations or reply._proof:
             self.metadata["acl"] = "REAUTHORIZED"
 
     def finish(self, status: int) -> None:
         self.mark("")
         if status >= 400:
-            self.metadata.update(response_type="error", failed_stage=self.spans[-1][0])
+            self.metadata.update(
+                response_type="error",
+                failed_stage=self.spans[-1][0],
+                final_decision="BLOCK",
+                reason=self.metadata.get("error_code", f"HTTP_{status}"),
+                decision_stage=self.spans[-1][0],
+            )
+            self.dispatches.clear()
             for name in (
                 "ranked",
+                "answer_redacted",
+                "expansion",
+                "dispatched",
                 "scope_refs",
                 "citations",
                 "sources",
@@ -233,9 +314,9 @@ async def export(turn: Turn) -> None:
     try:
         async with asyncio.timeout(2), local_client() as client:
             await send(client, turn)
-        logger.info("request_id=%s langfuse=ACKNOWLEDGED", turn.request_id)
+        logger.info("request_id=%s langfuse=ACKNOWLEDGED readback=UNVERIFIED", turn.request_id)
     except Exception:
-        logger.warning("request_id=%s langfuse=UNAVAILABLE", turn.request_id)
+        logger.warning("request_id=%s langfuse=UNAVAILABLE export=FAILED", turn.request_id)
 
 
 class TraceMiddleware:

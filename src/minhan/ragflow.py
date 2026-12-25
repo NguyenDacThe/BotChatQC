@@ -2,6 +2,7 @@ import asyncio
 import json
 from collections import Counter
 from collections.abc import Awaitable, Callable
+from dataclasses import replace
 from typing import Annotated, Any, Literal
 
 import httpx
@@ -288,6 +289,8 @@ class RAGFlowGateway:
         pins = next(f.chunks for f in self.release.files if f.document_id == m.document_id)
         if len(pins) > 20:
             return ()
+        if turn := CURRENT.get():
+            turn.dispatch(replace(scope, mappings=(m,)), "NEIGHBORS")
         async with httpx.AsyncClient(
             base_url=s.ragflow_base_url,
             headers={"Authorization": "Bearer " + s.ragflow_api_key.get_secret_value()},
@@ -367,7 +370,7 @@ class RAGFlowGateway:
         mark("retrieval")
         turn = CURRENT.get()
         if turn:
-            turn.query(question)
+            turn.query(question, scope)
             turn.metadata["evidence_validation"] = "PENDING"
         try:
             async with asyncio.timeout(self.settings.dependency_timeout_seconds):
