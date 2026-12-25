@@ -21,9 +21,9 @@ from sqlalchemy.ext.asyncio import AsyncConnection
 from minhan.config import Settings
 from minhan.db import engine_for, mappings, policy, provisions, versions
 from minhan.db import ingestion_jobs as jobs
+from minhan.intent import unsafe_content
 from minhan.kb import clean, digest, job_key, legal_page, source
 from minhan.law_word import read_pages, review_window
-from minhan.live import ATTACK
 from minhan.manifest import ValidatedDocument, safe_path, validate
 from minhan.release import CheckedFile, Provision, Release
 from minhan.reserve import reserve
@@ -40,7 +40,7 @@ from scripts.ingest import (
 
 
 def validate_review(root: Path, d: ValidatedDocument, review: Provision, s: Settings) -> None:
-    if not review.covers(d, s.policy_as_of) or ATTACK.search(" ".join(review.excerpt.split())):
+    if not review.covers(d, s.policy_as_of) or unsafe_content(review.excerpt):
         raise ValueError("invalid_review")
     last = review.last_page or review.page
     if d.source.suffix == ".docx":

@@ -70,8 +70,10 @@ class FixtureRepo:
     async def account(self, username: str) -> Account | None:
         return Account(self.user, self.password_hash) if username == "synthetic" else None
 
-    async def issue(self, principal: Principal, token_hash: str, expires_at: datetime) -> bool:
-        if principal != self.user or not principal.active:
+    async def issue(
+        self, principal: Principal, token_hash: str, expires_at: datetime, *, verified_hash: str
+    ) -> bool:
+        if principal != self.user or not principal.active or verified_hash != self.password_hash:
             return False
         self.sessions[token_hash] = expires_at
         return True

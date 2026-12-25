@@ -1,4 +1,5 @@
-from dataclasses import dataclass
+import re
+from dataclasses import dataclass, replace
 from importlib.metadata import version
 from typing import Literal
 from uuid import UUID
@@ -13,7 +14,9 @@ from minhan.domain import (
     RetrievalPort,
     ServiceError,
 )
+from minhan.intent import Intent, classify, folded, unsafe_content
 from minhan.llm import Budget, Candidate, ModelPort, VerifierPort
+from minhan.observability import CURRENT, mark
 from minhan.security import Repository
 
 
@@ -37,6 +40,19 @@ BOT_VERSION = version("minhan-policy-rag")
 ResponseType = Literal["answered", "refused", "clarification", "out_of_scope"]
 
 
+def explicit_sources(question: str) -> set[str]:
+    return {"TL-" + n for n in re.findall(r"\btl ?([0-9]+)\b", folded(question))}
+
+
+def restrict_sources(scope: AuthorizedScope, requested: set[str]) -> AuthorizedScope | None:
+    if not requested:
+        return scope
+    selected = tuple(m for m in scope.mappings if m.logical_id in requested)
+    if {m.logical_id for m in selected} != requested:
+        return None
+    return replace(scope, mappings=selected)
+
+
 class ChatReply(BaseModel):
     model_config = ConfigDict(json_schema_serialization_defaults_required=True)
     request_id: UUID
@@ -56,6 +72,36 @@ class ChatReply(BaseModel):
         return self.status
 
 
+def route(question: str, request_id: UUID, profile_id: str) -> ChatReply | None:
+    mark("intent")
+    intent = classify(question)
+    mark("guardrail")
+    if turn := CURRENT.get():
+        turn.metadata.update(
+            intent=intent.value,
+            guardrail={
+                Intent.POLICY: "CONTINUE",
+                Intent.REJECT: "REJECT",
+                Intent.OUTSIDE: "REDIRECT",
+                Intent.GREETING: "GREET",
+            }[intent],
+        )
+    if intent == Intent.POLICY:
+        return None
+    status: ResponseType = "refused"
+    message = NEUTRAL_REFUSAL
+    if intent == Intent.GREETING:
+        status = "answered"
+        message = "Chào bạn! Mình có thể giúp bạn tra cứu chính sách Minh An."
+    elif intent == Intent.OUTSIDE:
+        status = "out_of_scope"
+        message = "Xin lỗi, mình chỉ hỗ trợ hỏi đáp về chính sách nội bộ Minh An."
+    mark("render")
+    return ChatReply(
+        request_id=request_id, status=status, answer=message, citations=[], profile_id=profile_id
+    )
+
+
 @dataclass(frozen=True)
 class FixturePipeline:
     retrieval: RetrievalPort
@@ -72,7 +118,11 @@ class FixturePipeline:
         request_id: UUID,
         profile_id: str,
     ) -> ChatReply:
+        mark("authorization")
         scope = await repo.scope(token_hash, principal)
+        turn = CURRENT.get()
+        if turn:
+            turn.scope(scope)
         if scope is None:
             await self._check(repo, token_hash, principal, None)
             return ChatReply(
@@ -82,14 +132,21 @@ class FixturePipeline:
                 citations=[],
                 profile_id=profile_id,
             )
-        evidence = await self.retrieval.retrieve(question, scope)
+        requested = explicit_sources(question)
+        search = restrict_sources(scope, requested)
+        if search is None:
+            return await self._refuse(repo, token_hash, principal, scope, request_id, profile_id)
+        mark("retrieval")
+        evidence = await self.retrieval.retrieve(question, search)
+        mark("alignment")
         if len({item.chunk_id for item in evidence}) != len(evidence) or any(
-            item.mapping not in scope.mappings for item in evidence
+            item.mapping not in search.mappings for item in evidence
         ):
             raise ServiceError(ErrorCode.UNSAFE_RESPONSE)
         await self._check(repo, token_hash, principal, scope)
         if (
             not evidence
+            or any(unsafe_content(item.excerpt) for item in evidence)
             or sum(len(item.excerpt) for item in evidence) > self.budget.max_context_chars
         ):
             return ChatReply(
@@ -101,7 +158,13 @@ class FixturePipeline:
             )
         if self.budget.max_calls < 2:
             raise ServiceError(ErrorCode.UNAVAILABLE)
+        mark("ranking")
+        if turn:
+            turn.ranked(evidence)
+            turn.metadata["model_usage"] = "UNKNOWN"
+        mark("generation")
         raw = await self.model.generate(question, evidence, self.budget)
+        mark("verification")
         if len(raw) > 16_000:
             raise ServiceError(ErrorCode.UNSAFE_RESPONSE)
         try:
@@ -112,7 +175,11 @@ class FixturePipeline:
         used_ids = {ref for claim in candidate.claims for ref in claim.evidence_ids}
         if not used_ids.issubset(by_id):
             raise ServiceError(ErrorCode.UNSAFE_RESPONSE)
+        if requested and requested != {by_id[i].mapping.logical_id for i in used_ids}:
+            return await self._refuse(repo, token_hash, principal, scope, request_id, profile_id)
         await self._check(repo, token_hash, principal, scope)
+        if any(unsafe_content(claim.text) for claim in candidate.claims):
+            return await self._refuse(repo, token_hash, principal, scope, request_id, profile_id)
         if candidate.claims:
             result = await self.verifier.verify(question, candidate, evidence, self.budget)
             if result.supported != (True,) * len(candidate.claims):
@@ -129,6 +196,7 @@ class FixturePipeline:
                 profile_id=profile_id,
             )
         # This test flow has no persisted citation route. IDs are derived per request.
+        mark("render")
         from uuid import uuid5
 
         return ChatReply(

@@ -15,16 +15,17 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, ConfigDict, Field, field_validator
-from sqlalchemy import insert
+from sqlalchemy import insert, update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import async_sessionmaker
 from starlette.exceptions import HTTPException
 
-from minhan.chat import BOT_VERSION, ChatReply, FixturePipeline
+from minhan.chat import BOT_VERSION, ChatReply, FixturePipeline, route
 from minhan.config import Settings
 from minhan.db import PostgresRepository, engine_for, request_trace
 from minhan.domain import NEUTRAL_REFUSAL, PERSONAS, ErrorCode, Persona, Principal, ServiceError
-from minhan.live import STAGE, STAGES, USAGE, Runtime
+from minhan.live import STAGE, STAGES, USAGE, Runtime, historical
+from minhan.observability import CURRENT, TraceMiddleware
 from minhan.readiness import probe_database, probe_ragflow
 from minhan.security import AuthService, Repository, hash_token
 
@@ -63,7 +64,8 @@ class ChatRequest(StrictRequest):
     @classmethod
     def canonical_question(cls, value: str) -> str:
         if any(
-            unicodedata.category(char) in {"Cc", "Cf"} and char not in "\r\n\t" for char in value
+            unicodedata.category(char) in {"Cc", "Cf", "Cs"} and char not in "\r\n\t"
+            for char in value
         ):
             raise ValueError("unsupported control character")
         if not value.strip():
@@ -115,6 +117,12 @@ _ERROR_DETAILS = {
 
 
 def _error(request: Request, code: ErrorCode) -> JSONResponse:
+    if turn := CURRENT.get():
+        turn.metadata["error_code"] = code.value
+        if code in (ErrorCode.STALE_SCOPE, ErrorCode.AUTH_REQUIRED):
+            turn.metadata["acl"] = "DENIED"
+        if code == ErrorCode.UNSAFE_RESPONSE:
+            turn.metadata["evidence_validation"] = "REJECTED"
     public_code = code if code in _ERROR_DETAILS else ErrorCode.UNAVAILABLE
     status, message = _ERROR_DETAILS[public_code]
     request.state.outcome = code
@@ -175,7 +183,9 @@ def create_app(
         request: Request,
         call_next: Callable[[Request], Awaitable[Response]],
     ) -> Response:
-        request.state.request_id = uuid4()
+        turn = CURRENT.get()
+        request.state.request_id = turn.request_id if turn else uuid4()
+        request.state.deadline = asyncio.get_running_loop().time() + config.request_timeout_seconds
         request.state.outcome = "ok"
         start = monotonic()
         try:
@@ -202,6 +212,13 @@ def create_app(
             (monotonic() - start) * 1000,
         )
         return response
+
+    app.add_middleware(
+        TraceMiddleware,
+        profile=config.profile_id,
+        version=BOT_VERSION,
+        enabled=config.langfuse_enabled,
+    )
 
     @app.exception_handler(ServiceError)
     async def service_error(request: Request, exc: ServiceError) -> JSONResponse:
@@ -231,10 +248,15 @@ def create_app(
                 yield PostgresRepository(sessions, config.policy_as_of, session=session)
 
     async def require_access(
+        request: Request,
         credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)],
         request_repo: Annotated[Repository | None, Depends(request_repository)],
     ) -> Access:
-        if credentials is None or not re.fullmatch(r"[a-zA-Z0-9_-]{43}", credentials.credentials):
+        if (
+            len(request.headers.getlist("authorization")) != 1
+            or credentials is None
+            or not re.fullmatch(r"[a-zA-Z0-9_-]{43}", credentials.credentials)
+        ):
             raise ServiceError(ErrorCode.AUTH_REQUIRED)
         if request_repo is None:
             raise ServiceError(ErrorCode.UNAVAILABLE)
@@ -357,6 +379,63 @@ def create_app(
             access.token_hash
         ):
             raise ServiceError(ErrorCode.AUTH_REQUIRED)
+        turn = CURRENT.get()
+        if turn:
+            turn.metadata.update(
+                persona=access.principal.persona_id, query_length=len(body.question)
+            )
+            if runtime:
+                turn.metadata.update(
+                    kb_version=runtime.release.fingerprint, acl_version=runtime.release.acl
+                )
+        async with asyncio.timeout_at(request.state.deadline):
+            reply = await answer(request, body, access)
+            try:
+                await reauthorize(body, access, reply)
+            except ServiceError:
+                # The audit insert precedes this final check. Do not leave a
+                # successful outcome behind when publication is denied.
+                if isinstance(access.repo, PostgresRepository):
+                    async with access.repo.transaction() as conn:
+                        await conn.execute(
+                            update(request_trace)
+                            .where(request_trace.c.request_id == request.state.request_id)
+                            .values(outcome="unavailable")
+                        )
+                raise
+            if turn:
+                turn.result(reply)
+            return reply
+
+    async def reauthorize(body: ChatRequest, access: Access, reply: ChatReply) -> None:
+        if (
+            (reply.citations or reply.ranked_chunks)
+            and runtime
+            and isinstance(access.repo, PostgresRepository)
+        ):
+            # Recheck after the PostgreSQL trace transaction, before publishing evidence.
+            current = await runtime.scope(
+                access.repo,
+                access.token_hash,
+                access.principal,
+                historical(body.question),
+            )
+            if not current:
+                raise ServiceError(ErrorCode.STALE_SCOPE)
+            allowed_ids = {m.document_id for m in current.mappings}
+            records = {
+                f.record: f.version_id
+                for f in runtime.release.files
+                if f.document_id in allowed_ids
+            }
+            if any(
+                records.get(f"{c.doc_id}@{c.version}") != c.version_id for c in reply.citations
+            ) or any(f"{r.doc_id}@{r.version}" not in records for r in reply.ranked_chunks):
+                raise ServiceError(ErrorCode.STALE_SCOPE)
+        elif await access.repo.principal(access.token_hash) != access.principal:
+            raise ServiceError(ErrorCode.AUTH_REQUIRED)
+
+    async def answer(request: Request, body: ChatRequest, access: Access) -> ChatReply:
         if pipeline is None:
             start = monotonic()
             USAGE.set(None)
@@ -364,7 +443,13 @@ def create_app(
             STAGES.set({})
             outcome = "unavailable"
             try:
-                if not runtime or not isinstance(access.repo, PostgresRepository):
+                if not runtime:
+                    early = route(body.question, request.state.request_id, config.profile_id)
+                    if early:
+                        outcome = "ok" if early.status == "answered" else "declined"
+                        return early
+                    raise ServiceError(ErrorCode.UNAVAILABLE)
+                if not isinstance(access.repo, PostgresRepository):
                     raise ServiceError(ErrorCode.UNAVAILABLE)
                 result = await runtime.answer(
                     access.repo,
@@ -399,6 +484,10 @@ def create_app(
                         times,
                     )
                 usage = USAGE.get()
+                if usage and (turn := CURRENT.get()):
+                    turn.metadata.update(
+                        model_usage="OBSERVED", input_tokens=usage[0], output_tokens=usage[1]
+                    )
                 if isinstance(access.repo, PostgresRepository):
                     async with access.repo.transaction() as conn:
                         await conn.execute(
@@ -417,6 +506,9 @@ def create_app(
                             )
                         )
         async with asyncio.timeout(pipeline.budget.timeout_seconds):
+            early = route(body.question, request.state.request_id, config.profile_id)
+            if early:
+                return early
             return await pipeline.answer(
                 access.repo,
                 access.token_hash,

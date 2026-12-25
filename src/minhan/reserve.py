@@ -4,7 +4,7 @@ import hashlib
 import re
 import sqlite3
 from contextlib import closing
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 from minhan.config import Settings
@@ -13,13 +13,23 @@ from minhan.domain import ErrorCode, ServiceError
 LEDGER = Path(__file__).resolve().parents[2] / "artifacts/local/budgets"
 
 
+def _amount(value: str) -> Decimal:
+    try:
+        amount = Decimal(value)
+    except (InvalidOperation, TypeError):
+        raise ServiceError(ErrorCode.UNAVAILABLE) from None
+    if not amount.is_finite() or amount <= 0:
+        raise ServiceError(ErrorCode.UNAVAILABLE)
+    return amount
+
+
 def _ceiling(db: sqlite3.Connection) -> Decimal | None:
     db.execute(
         "CREATE TABLE IF NOT EXISTS amendments (previous TEXT, revised TEXT, receipt TEXT UNIQUE, approved_at TEXT DEFAULT CURRENT_TIMESTAMP)"
     )
-    cap = min((Decimal(row[0]) for row in db.execute("SELECT cap FROM reservations")), default=None)
+    cap = min((_amount(row[0]) for row in db.execute("SELECT cap FROM reservations")), default=None)
     for old, new in db.execute("SELECT previous,revised FROM amendments ORDER BY rowid"):
-        if cap != Decimal(old) or Decimal(new) <= Decimal(old) or not Decimal(new).is_finite():
+        if cap != _amount(old) or _amount(new) <= _amount(old):
             raise ServiceError(ErrorCode.UNAVAILABLE)
         cap = Decimal(new)
     return cap
@@ -78,9 +88,9 @@ def reserve(settings: Settings, root: Path = LEDGER, *, check_only: bool = False
             if ceiling is not None
             else settings.hard_budget_usd
         )
-        spent = sum(Decimal(p.read_text()) for p in root.glob("*/*.slot"))
+        spent = sum(_amount(p.read_text()) for p in root.glob("*/*.slot"))
         for (amount,) in db.execute("SELECT amount FROM reservations"):
-            spent += Decimal(amount)
+            spent += _amount(amount)
 
         if spent + cost > cap:
             raise ServiceError(ErrorCode.UNAVAILABLE)

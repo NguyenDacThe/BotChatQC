@@ -132,8 +132,9 @@ class AuthorizedScope:
 
     def __post_init__(self) -> None:
         if (
-            not self.principal.active
+            self.principal.active is not True
             or self.principal.persona_id not in PERSONAS
+            or type(self.epoch) is not int
             or self.epoch < 1
             or not self.mappings
             or len({(item.logical_id, item.provision_key) for item in self.mappings})
@@ -148,7 +149,7 @@ class AuthorizedScope:
             or len({item.document_id for item in self.mappings}) != len(self.mappings)
             or any(
                 not (
-                    item.active
+                    item.active is True
                     and isinstance(item.version_id, UUID)
                     and item.version_id.int != 0
                     and re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", item.dataset_id)
@@ -178,14 +179,19 @@ class AuthorizedScope:
 def build_scope(
     principal: Principal, epoch: int, as_of: date, entries: tuple[ScopeEntry, ...]
 ) -> AuthorizedScope | None:
-    if not principal.active or principal.persona_id not in PERSONAS or epoch < 1:
+    if (
+        principal.active is not True
+        or principal.persona_id not in PERSONAS
+        or type(epoch) is not int
+        or epoch < 1
+    ):
         return None
     permitted: list[Mapping] = []
     for entry in entries:
         doc, version, rule, mapping = entry.document, entry.version, entry.rule, entry.mapping
         if (
-            doc.active
-            and version.active
+            doc.active is True
+            and version.active is True
             and isinstance(version.version_id, UUID)
             and version.version_id.int != 0
             and doc.current_version_id == version.version_id
@@ -195,11 +201,12 @@ def build_scope(
             and (version.effective_to is None or as_of < version.effective_to)
             and rule is not None
             and rule.allowed is True
+            and type(rule.epoch) is int
             and rule.epoch == epoch
             and rule.logical_id == doc.logical_id
             and rule.persona_id == principal.persona_id
             and mapping is not None
-            and mapping.active
+            and mapping.active is True
             and mapping.bucket == doc.bucket
             and mapping.logical_id == doc.logical_id
             and mapping.version_id == version.version_id
