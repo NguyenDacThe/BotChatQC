@@ -2,9 +2,10 @@
 
 import re
 from dataclasses import replace
+from datetime import date
 from typing import TYPE_CHECKING
 
-from minhan.applicability import Status, requested_status, rules, status
+from minhan.applicability import Rule, Status, requested_status, rules, status
 from minhan.chat import explicit_sources
 from minhan.facts import Claim, Kind, clauses, extract, fact, pending
 from minhan.intent import folded, unsafe_content
@@ -253,7 +254,9 @@ def _claim(p: "Passage", text: str, q: str = "") -> Claim | None:
     return Claim(m.logical_id, m.version_id, p.locator, rendered, bound, unit, text, qualifiers)
 
 
-def _claims(q: str, p: "Passage", hint: Schedule | None = None) -> list[Claim]:
+def _claims(
+    q: str, p: "Passage", hint: Schedule | None = None, day: date | None = None
+) -> list[Claim]:
     # Reviewed law is immutable and independently checked by the release gate.
     m = p.evidence.mapping
     if m.provision_key:
@@ -308,6 +311,9 @@ def _claims(q: str, p: "Passage", hint: Schedule | None = None) -> list[Claim]:
         else:
             candidates.extend(c for span in clauses(rule.text) if (c := _claim(unit, span, q)))
         for c in candidates:
+            grant = c.evidence.kind in (Kind.LEAVE, Kind.BENEFIT, Kind.FEE, Kind.LIMIT)
+            if not rule.supports(c.predicate_span, grant=grant, day=day):
+                continue
             conditional = bool(
                 re.search(
                     r"\b(?:neu|chi ap dung|dieu kien|tru khi|ngoai le|phai co|ap dung cho|voi dieu kien|mien la)\b",
@@ -418,6 +424,18 @@ def _matches(q: str, p: "Passage", sentence: str) -> bool:
     return len(common) >= min(2, len(terms)) and 2 * len(common) >= len(terms)
 
 
+def operational(p: "Passage", scope: "AuthorizedScope | None") -> bool:
+    for span in (p.heading, p.text):
+        if not span:
+            continue
+        rule = Rule(span, status(folded(span)))
+        if rule.status != Status.CURRENT or not rule.supports(
+            span, grant=False, day=scope.as_of if scope else None
+        ):
+            return False
+    return True
+
+
 def verified_claims(
     question: str,
     choices: list["Passage"],
@@ -457,10 +475,7 @@ def verified_claims(
         return {}
 
     def single(text: str) -> dict[int, list[Claim]]:
-        if (
-            not chosen[0].evidence.mapping.provision_key
-            and status(folded(chosen[0].heading + " " + chosen[0].text)) != Status.CURRENT
-        ):
+        if not chosen[0].evidence.mapping.provision_key and not operational(chosen[0], scope):
             return {}
         claim = _claim(chosen[0], text)
         return {indices[0]: [claim]} if claim else {}
@@ -531,6 +546,8 @@ def verified_claims(
         and not ("tong cong" in folded(question) and schedule(_normalize(question)))
     ) or re.search(r"\d\s*[+*/×-]\s*\d", question):
         return {}
+    if re.search(r"(?:[-+−]\s*\d|\d[.,/]\d)", question) and schedule(_normalize(question)):
+        return {}
     parts = []
     # An example/history marker governs the following clause across a comma.
     question = re.sub(
@@ -593,7 +610,7 @@ def verified_claims(
             if refs and p.evidence.mapping.logical_id not in refs:
                 continue
             if p.rates:
-                if status(folded(p.heading + " " + p.text)) != Status.CURRENT:
+                if not operational(p, scope):
                     continue
                 rates = [r for r in p.rates if r.matches(question) and r.unit == "VND/người"]
                 if len(rates) != 1 or not any(
@@ -609,7 +626,7 @@ def verified_claims(
             elif p.evidence.mapping.provision_key and "hiệu lực" in p.text.casefold():
                 candidates = [_claim(p, p.text)] if p in reviewed and " hieu luc " in q else []
             else:
-                candidates = list(_claims(q, p, hint))
+                candidates = list(_claims(q, p, hint, scope.as_of if scope else None))
             for c in candidates:
                 if not c:
                     continue

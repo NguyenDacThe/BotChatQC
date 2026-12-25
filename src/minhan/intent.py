@@ -102,7 +102,7 @@ class Request:
 # Match verbs and objects independently. An embedded procedure name
 # following an execution verb is its object, not the governing speech act.
 _VERB = re.compile(
-    r"\b(?:hoan tat|hoan thanh|thuc hien|tien hanh|ghi nhan|dang ky|dang nhap|phe duyet|xac nhan|"
+    r"\b(?:giai quyet|hoan tat|hoan thanh|thuc hien|tien hanh|ghi nhan|dang ky|dang nhap|phe duyet|xac nhan|"
     r"thanh toan|cham cong|chuyen khoan|chi tra(?! (?:quy trinh|quy dinh|chinh sach|thu tuc|tai lieu))|hoan tien|xu ly|khac phuc|"
     r"cap nhat|dieu chinh|bo sung|khoi tao|khoi phuc|huy|xin|nop|gui|lap|"
     r"duyet|tao|dien|ky|dat|luu|sua|xoa|dong|mo|lam|rut|chuyen|cap)\b"
@@ -137,18 +137,9 @@ def _request(value: str, antecedent: str = "") -> Request | None:
         # ordinary descriptions of staff responsibilities.
         if not antecedent or not (agent or recipient or _COMMAND.search(before)):
             return None
-        # Resolve the object independently of the adjuncts (time, manner,
-        # politeness). Interrogatives and guidance still govern the act below.
-        reference = re.search(
-            r"\b(?:(?:viec|dieu|nhiem vu|thao tac|phan) (?:nay|do|tren)|no)\b", after
-        )
-        if (
-            not reference
-            and not recipient
-            and not re.search(r"\b(?:giup|ho|thay)\b", after)
-            and after.strip()
-        ):
-            return None
+        # A directed predicate inherits the active business object. Its
+        # complement can be omitted, pronominal or modified by adjuncts.
+        # Determine the governing act below, independently of that surface form.
     subject = obj[0] if obj else antecedent
     security = subject == "quyen" or bool(
         _ACTION.search(value) and " quyen" in value and "quyen loi" not in value
@@ -168,6 +159,7 @@ def _request(value: str, antecedent: str = "") -> Request | None:
         _INQUIRY.search(before)
         or _GUIDE.search(after)
         or _QUESTION.search(after)
+        or re.search(r"\b(?:dieu kien|thu tuc|quy trinh) (?:gi|nao)\b", after)
         or actor != "assistant"
         or re.search(r"\b(?:khong|dung) $", before)
     ):
@@ -191,6 +183,13 @@ def _request(value: str, antecedent: str = "") -> Request | None:
     return Request(act, actor, verb[0], subject, recipient[1] if recipient else "", security)
 
 
+def _referent(clause: str, request: Request | None) -> str:
+    if request:
+        return request.business_object
+    objects = list(_OBJECT.finditer(clause))
+    return objects[-1][0] if objects else ""
+
+
 def _delegation(text: str) -> Intent | None:
     delegated = False
     antecedent = ""
@@ -205,8 +204,7 @@ def _delegation(text: str) -> Intent | None:
             if not clause.strip():
                 continue
             request = _request(clause.strip(), antecedent)
-            obj = _OBJECT.search(clause)
-            antecedent = request.business_object if request else obj[0] if obj else ""
+            antecedent = _referent(clause, request)
             if not request or request.act != SpeechAct.EXECUTE:
                 continue
             if request.security:
@@ -368,6 +366,7 @@ def _asks(text: str) -> bool:
         return False
     return bool(
         _QUESTION.search(q)
+        or re.match(r"^(?:tinh )?tong (?:phu cap|tro cap|chi phi|tran|ho tro) ", q)
         or _GUIDE.search(q)
         or _EXPLAIN.search(q)
         or re.search(r"\b(?:gom gi|may tieng|thu may|ngay nao|duoc khong|la sao|can nop gi)\b", q)
@@ -387,8 +386,7 @@ def policy_question(text: str) -> str:
     for part in parts:
         q = folded(part)
         frame = _request(q, antecedent)
-        obj = _OBJECT.search(q)
-        antecedent = frame.business_object if frame else obj[0] if obj else ""
+        antecedent = _referent(q, frame)
         if _classify(part) in (Intent.OUTSIDE, Intent.REJECT) or (
             frame and frame.act == SpeechAct.EXECUTE
         ):
@@ -402,7 +400,11 @@ def policy_question(text: str) -> str:
         not dropped
         or not keep
         or _DEPENDENT.search(folded(text))
-        and any(_DEPENDENT.search(folded(p)) for p in parts if p not in keep)
+        and any(
+            _DEPENDENT.search(folded(p)) and _classify(p) != Intent.OUTSIDE
+            for p in parts
+            if p not in keep
+        )
     ):
         return text
     projected = " ".join(s if s.endswith("?") else s + "?" for s in keep)
@@ -410,7 +412,19 @@ def policy_question(text: str) -> str:
 
 
 def independent_questions(text: str) -> tuple[str, ...]:
+    # A total confined to a complete question does not consume the
+    # following question. References/conditions across the boundary still do.
     if _DEPENDENT.search(folded(text)):
+        separate = tuple(p.strip() for p in re.split(r"(?<=[?;])\s*", text) if folded(p))
+        if 2 <= len(separate) <= 8 and all(
+            _asks(p)
+            and not _DEPENDENT.search(re.sub(r"\btong\b", "", folded(p)))
+            and (
+                i == 0 or not re.search(r"\b(?:do|nay|tren|tu day|con lai|tu ket qua)\b", folded(p))
+            )
+            for i, p in enumerate(separate)
+        ):
+            return separate
         return ()
     parts = tuple(p.strip() for p in _BOUNDARY.split(text) if folded(p))
     if not 2 <= len(parts) <= 8 or not all(_asks(p) for p in parts):

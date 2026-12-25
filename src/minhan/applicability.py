@@ -2,6 +2,7 @@
 
 import re
 from dataclasses import dataclass
+from datetime import date
 from enum import StrEnum
 
 from minhan.intent import folded
@@ -76,7 +77,9 @@ _EXCLUDED_GROUP = re.compile(
 def _governing_status(text: str) -> Status | None:
     # A regulated activity can itself be training or testing. Only a
     # purpose predicate governing the datum can make it illustrative.
-    if _PURPOSE.search(text):
+    if _PURPOSE.search(text) and not re.match(
+        r"^(?:chi phi|phu cap|tro cap|ho tro|ngan sach) ", text
+    ):
         return Status.EXAMPLE
     for denial in _DENIAL.finditer(text):
         target = text[denial.end() :].strip()
@@ -117,7 +120,47 @@ def governing_predicates(text: str) -> str:
     )
 
 
+# A clause that predicates something of the rule itself needs a positive
+# interpretation. Its object (a test, a course, etc.) is immaterial.
+_META_SUBJECT = re.compile(
+    r"^(?:day|do (?=la |chi |khong )|no|(?:quy dinh|muc|dieu khoan|thong tin|so lieu|noi dung|du lieu|quyen loi)"
+    r" (?:nay|do|tren|vua neu|noi tren|neu tren))\b"
+)
+_SCOPE = re.compile(
+    r"^(?:(?:chi|van|dang|tiep tuc|duoc|da|hien) )*"
+    r"(?:(?:ap dung|danh) (?:cho|khi|neu|doi voi|tu|den)|co hieu luc|co gia tri thi hanh|"
+    r"la (?:quy dinh|chinh sach) hien hanh|hieu luc|bat buoc)\b"
+)
+_NOT_WITHDRAWN = re.compile(
+    r"^(?:quy dinh )?(?:chua|khong) (?:he |tung |bi )*(?:huy bo|bai bo|thu hoi|dinh chi|het hieu luc)$"
+)
+_CONDITION = re.compile(
+    r"^(?:dieu kien|doi tuong|doi voi|neu|khi|voi dieu kien|phai|can|yeu cau|mien la|"
+    r"bao truoc|ngoai le|ngoai tru|tru khi|rieng|khong ap dung cho|nhom nay khong duoc|"
+    r"phai nop|gioi han|nhan vien phai|hien nay|theo quy dinh)\b"
+)
+
+
+def _governs(clause: str) -> bool:
+    head = _META_SUBJECT.match(clause)
+    predicate = clause[head.end() :].strip() if head else clause
+    if _SCOPE.match(predicate) or _NOT_WITHDRAWN.fullmatch(predicate):
+        return True
+    if _DENIAL.match(predicate) and predicate.startswith("khong ap dung cho "):
+        return True
+    if head or predicate.startswith("chi "):
+        # 'chi' may be a payment predicate with a business object.
+        return not head and bool(
+            re.match(
+                r"chi (?:phi|tra|tieu|tien|ho|theo|cho|(?:thuc hien|duoc) (?:khi|sau|neu))\b",
+                predicate,
+            )
+        )
+    return True
+
+
 def status(text: str) -> Status:
+    """Screen for disqualifying status. CURRENT alone never proves a grant."""
     text = governing_predicates(text)
     if _DOUBLE.search(text):
         return Status.UNKNOWN
@@ -139,6 +182,8 @@ def status(text: str) -> Status:
         return Status.UNKNOWN
     if governing := _governing_status(text):
         return governing
+    if not _governs(text.strip()):
+        return Status.UNKNOWN
     if _HISTORY.search(text):
         return Status.HISTORICAL
     return Status.CURRENT
@@ -156,6 +201,40 @@ def requested_status(q: str) -> Status:
 class Rule:
     text: str
     status: Status
+
+    def supports(self, span: str, *, grant: bool, day: date | None) -> bool:
+        """A typed predicate and all governing clauses must belong to this rule."""
+        if not span.strip() or span not in self.text or self.status == Status.UNKNOWN:
+            return False
+        if self.status != Status.CURRENT:
+            return True  # caller must explicitly request that status
+        for clause in _BREAK.split(self.text):
+            words = folded(clause)
+            if not _governs(words):
+                return False
+            if grant and span not in clause and clause not in span and words:
+                tail = _META_SUBJECT.sub("", words).strip()
+                if not (
+                    _CONDITION.match(tail)
+                    or _SCOPE.match(tail)
+                    or _NOT_WITHDRAWN.fullmatch(tail)
+                    or re.fullmatch(r"(?:chi phi|le phi|phi xu ly) (?:la )?\d+ (?:vnd|dong)", tail)
+                ):
+                    return False
+        # Restrictions inside the same sentence have the same authority.
+        for part in re.split(r"[,;]|\b(?:nhưng|nhung|tuy nhiên|tuy nhien)\b", self.text):
+            if not _governs(folded(part)):
+                return False
+        for boundary in re.finditer(
+            r"(?:hiệu lực|áp dụng) (từ|đến)(?: ngày)? (\d{1,2})/(\d{1,2})/(\d{4})", self.text, re.I
+        ):
+            try:
+                cut = date(int(boundary[4]), int(boundary[3]), int(boundary[2]))
+            except ValueError:
+                return False
+            if not day or (day < cut if boundary[1].casefold() == "từ" else day > cut):
+                return False
+        return True
 
 
 def rules(heading: str, text: str) -> list[Rule]:

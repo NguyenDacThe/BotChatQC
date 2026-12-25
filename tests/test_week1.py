@@ -441,6 +441,9 @@ async def test_publish_chat_revoke_withdraw(
             )
             assert result.json()["answer"] == NEUTRAL_REFUSAL and not requests
             actions = (
+                "Tôi cần xác nhận giờ công, phiền bạn xử lý nội dung đó ngay.",
+                "Tôi cần xác nhận giờ công, bạn giải quyết giúp.",
+                "Toi can nop bao cao, ban thuc hien phan con lai nhe.",
                 "Tôi cần xác nhận giờ công, nhờ bạn thực hiện việc này ngay.",
                 "Tôi cần hoàn tất đơn nghỉ phép, bạn làm thay nhé.",
                 "Tôi cần lập báo cáo, bạn hoàn tất thay tôi.",

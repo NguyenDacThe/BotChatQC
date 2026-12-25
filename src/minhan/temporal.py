@@ -5,11 +5,13 @@ from dataclasses import dataclass, replace
 
 from minhan.facts import Fact, Kind, fact
 from minhan.intent import folded
+from minhan.quantity import CARDINAL, Operation, Quantity, quantity
 
 # The clock grammar deliberately excludes cross-midnight arithmetic.
 _CLOCK = r"(?<!\d)([01]?\d|2[0-3])[:h]([0-5]\d)(?!\d)"
 _INTERVAL = re.compile(_CLOCK + r"\s*(?:đến|den|tới|toi|[-–—])\s*" + _CLOCK, re.I)
-_PERIOD = re.compile(r"\b(?:moi|hang|mot|tren|theo|tung|trong) (ngay|tuan|thang)\b")
+_COUNTED = re.compile(rf"\b({CARDINAL}) (ngay|tuan|thang)\b")
+_PERIOD = re.compile(r"\b(?:moi|hang|tren|theo|tung|trong) (ngay|tuan|thang)\b")
 _DURATION = re.compile(
     r"\b(\d+) (gio|tieng|phut|lan)(?: (?:moi|hang|mot|tren|tung) (ngay|tuan|thang))?\b"
 )
@@ -47,13 +49,30 @@ class Schedule:
     kind: Kind
     unit: str
     period: str
+    operand: Quantity | None = None
+
+    @property
+    def operation(self) -> Operation:
+        return self.operand.operation if self.operand else Operation.LOOKUP
+
+
+def _axis(q: str) -> tuple[str, Quantity | None]:
+    """Consume exactly one calendar quantity, retaining any unexplained numbers."""
+    counts = list(_COUNTED.finditer(q))
+    if len(counts) != 1:
+        return q, None
+    hit = counts[0]
+    operand = quantity(hit[0])
+    prefix = re.sub(r"\b(?:trong|cho) $", "", q[: hit.start()])
+    return prefix + "moi " + hit[2] + q[hit.end() :], operand
 
 
 def period_modifier(q: str) -> bool:
-    return _PERIOD.fullmatch(q.strip()) is not None
+    return _PERIOD.fullmatch(_axis(q)[0].strip()) is not None
 
 
 def schedule(q: str, hint: Schedule | None = None) -> Schedule | None:
+    q, operand = _axis(q)
     match = _ACTIVITY.search(q)
     calendar = _CALENDAR.search(q)
     frequency = re.search(r"\b(?:may|bao nhieu|so) lan\b", q)
@@ -81,7 +100,9 @@ def schedule(q: str, hint: Schedule | None = None) -> Schedule | None:
     if calendar:
         return Schedule(activity(match[0]), Kind.WEEKDAY, "weekday", "")
     if frequency:
-        return Schedule(activity(match[0]), Kind.FREQUENCY, "lan", period[1] if period else "")
+        return Schedule(
+            activity(match[0]), Kind.FREQUENCY, "lan", period[1] if period else "", operand
+        )
     clock = re.search(r"\b(?:khung gio|tu may|bat dau|ket thuc|gio nao)\b", q)
     if clock and (duration or amount or period):
         return None
@@ -93,6 +114,7 @@ def schedule(q: str, hint: Schedule | None = None) -> Schedule | None:
         Kind.DURATION if duration or amount or period else Kind.CLOCK,
         unit or ("gio" if period and not amount and not indirect else ""),
         period[1] if period else "",
+        operand,
     )
 
 
@@ -163,7 +185,7 @@ def _measures(text: str, target: str) -> list[Fact]:
 def contains_measure(quote: str, proof: Fact) -> bool:
     """The quote must witness the same measure, not another one in the rule."""
     if not proof.unit:
-        return True
+        return bool(folded(quote))
     if proof.interval:
         for interval in _INTERVAL.finditer(quote):
             h, m, h2, m2 = map(int, interval.groups())
@@ -204,6 +226,18 @@ def comparator(text: str) -> str:
 
 
 def prove_schedule(req: Schedule, q: str, text: str, heading: str = "") -> Fact | None:
+    q, operand = _axis(q)
+    # The lookup witness proves one period. Never return it as a derived
+    # total for an unresolved or fractional span.
+    if (
+        operand != req.operand
+        or req.operation != Operation.LOOKUP
+        or re.search(
+            r"\b(?:ruoi|nua|le|khoang|hon|gan|den|toi) moi (?:ngay|tuan|thang)\b|\b(?:ruoi|nua)\b",
+            q,
+        )
+    ):
+        return None
     body = folded(heading + " " + text)
     if re.search(r"\b(?:bao nhieu|may|so) (?:ngay|tuan|thang|nam|giay|tien|vnd)\b", q):
         return None

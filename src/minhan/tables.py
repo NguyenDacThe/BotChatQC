@@ -6,6 +6,7 @@ from decimal import Decimal
 
 from minhan.intent import folded
 from minhan.kb import clean, plain
+from minhan.quantity import quantity
 
 PAIR = re.compile(r"(.+?) ([A-Z]) / ([A-Z])( .+)?")
 BAND = re.compile(r"([A-Z])([1-9][0-9]?)–\1([1-9][0-9]?)")
@@ -42,15 +43,33 @@ class Rate:
     unit: str
 
     def matches(self, question: str) -> bool:
-        q = question.upper()
+        q = folded(question)
         return (
-            re.findall(r"\b[A-Z]\d+\b", q) in [[g] for g in self.members]
-            and re.findall(r"\bVÙNG ([A-Z])\b", q) == [self.zone]
-            and re.findall(r"\b(?:NGÀY|ĐÊM)\b", q) == [self.period.upper()]
-            and bool(re.search(r"\b" + re.escape(self.item.upper()) + r"\b", q))
+            re.findall(r"\b[a-z]\d+\b", q) in [[g.lower()] for g in self.members]
+            and re.findall(r"\bvung ([a-z])\b", q) == [self.zone.lower()]
+            and re.findall(r"\b(?:ngay|dem)\b", q) == [folded(self.period)]
+            and bool(re.search(r"\b" + re.escape(folded(self.item)) + r"\b", q))
         )
 
     def single_lookup(self, question: str) -> bool:
+        # Preserve distinctions such as a business item versus a homophone
+        # when the caller supplied diacritics.
+        if question.isascii():
+            q = re.sub(
+                r"\b(?:vung [a-z]|[a-z]\d+|" + re.escape(folded(self.item)) + r")\b",
+                " ",
+                question.casefold(),
+            )
+            q = re.sub(
+                r"\b(?:theo|phien|ban|cu|hien hanh|cua|quy che|quy dinh|chinh sach|cong tac phi|cong tac|phu cap|tran|muc|dinh muc|toi da|moi|dem|ngay|cho|la|bao nhieu|bang|o|cap bac|cap|vnd|nguoi)\b",
+                " ",
+                q,
+            )
+            return (
+                self.matches(question)
+                and not q.strip(" ,?.")
+                and not ("cu" in question.split() and "hien hanh" in question)
+            )
         if not self.matches(question):
             return False
         # Only a closed vocabulary of single amount queries. No calculations,
@@ -94,6 +113,10 @@ def sum_request(question: str) -> SumRequest | None:
         return None
     terms = []
     for part in parts:
+        # Multi-term arithmetic requires explicit numeric operands after
+        # normalization of unit rates. Single-term counts can be spelled out.
+        if not re.search(r"\b[1-9][0-9]{0,5} (?:ngày|đêm)\b", part):
+            return None
         lookup = quantity_lookup(part)
         if not lookup:
             return None
@@ -124,18 +147,22 @@ def render_total(cells: tuple[Rate, ...], request: SumRequest) -> tuple[str, str
     return explanation, rates[0].band
 
 
-_QUANTITY = re.compile(r"\b([1-9][0-9]{0,5})\s+(ngày|đêm)\b", re.I)
-_TOTAL_WORDS = re.compile(r"\b(?:tính tổng|tổng cộng|tổng tiền|tổng|tính|số tiền|trong)\b", re.I)
+_QUANTITY = re.compile(r"\b(\w+)\s+(ngày|đêm|ngay|dem)\b", re.I)
+_TOTAL_WORDS = re.compile(
+    r"\b(?:tính tổng|tổng cộng|tổng tiền|tổng|tính|số tiền|trong|tinh tong|tong cong|tong tien|tong|tinh|so tien)\b",
+    re.I,
+)
 
 
 def quantity_lookup(question: str) -> tuple[str, int] | None:
     """Remove only the explicit multiplier. The rest must pass single_lookup."""
-    values = list(_QUANTITY.finditer(question))
+    values = [m for m in _QUANTITY.finditer(question) if quantity(m[0])]
     if len(values) != 1 or re.search(r"[+*/×−-]|\d[.,]\d", question):
         return None
     value = values[0]
     lookup = _TOTAL_WORDS.sub(" ", question[: value.start()] + value[2] + question[value.end() :])
-    return " ".join(lookup.split()), int(value[1])
+    operand = quantity(value[0])
+    return (" ".join(lookup.split()), operand.count) if operand else None
 
 
 def multiply(rate: str, count: int, period: str, unit: str) -> str:

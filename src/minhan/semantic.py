@@ -31,6 +31,7 @@ class EvidenceClaim(BaseModel):
             self.rule == claim.rule
             and bool(self.quote.strip())
             and self.quote in claim.predicate_span
+            and claim.predicate_span in claim.source_unit
             and self.attribute == proof.kind
             and self.value == (proof.value if proof.unit else "")
             and self.unit == proof.unit
