@@ -1,9 +1,10 @@
 import re
 from collections.abc import Callable
 from dataclasses import dataclass, replace
+from datetime import date
 from importlib.metadata import version
 from typing import Literal
-from uuid import UUID
+from uuid import UUID, uuid5
 
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, ValidationError, computed_field
 
@@ -22,13 +23,44 @@ from minhan.intent import (
     preflight_question,
     unsafe_content,
 )
+from minhan.kb import digest
 from minhan.llm import Budget, Candidate, ModelPort, VerifierPort
 from minhan.observability import CURRENT, mark
 from minhan.security import Repository
 from minhan.semantic import PlanProposal, QueryPlan
 
 
+@dataclass(frozen=True)
+class CitationOrigin:
+    """Private reference to one verified selection. Never sent on the wire."""
+
+    day: date
+    historical: bool
+    chunk_id: str
+    chunk_hash: str
+    witness: str
+
+    def identifier(self, request: UUID, release: str, version: UUID, locator: str) -> UUID:
+        # Only an integrity cross-check. The session and current ACL are checked independently.
+        return uuid5(
+            request,
+            digest(
+                [
+                    release,
+                    str(version),
+                    self.day.isoformat(),
+                    self.historical,
+                    self.chunk_id,
+                    self.chunk_hash,
+                    self.witness,
+                    locator,
+                ]
+            ),
+        )
+
+
 class Citation(BaseModel):
+    _origin: CitationOrigin | None = PrivateAttr(default=None)
     citation_id: UUID
     doc_id: str
     version_id: UUID

@@ -21,6 +21,7 @@ from minhan.calculation import compose
 from minhan.chat import (
     ChatReply,
     Citation,
+    CitationOrigin,
     RankedChunk,
     SearchProof,
     explicit_sources,
@@ -1268,15 +1269,35 @@ class Runtime:
             supported = " ".join(dict.fromkeys(c.text for c in claims[idx]))
             locator = option.locator + option.pages + option.conditions_locator
             texts.append(f"{supported} [{d.doc_id}, {locator}{version}]{expired}")
-            citations.append(
-                Citation(
-                    citation_id=uuid5(trace, str(idx)),
-                    doc_id=m.logical_id,
-                    version_id=m.version_id,
-                    version=d.version,
-                    locator=locator,
-                )
+            origin = CitationOrigin(
+                scope.as_of,
+                old,
+                option.evidence.chunk_id,
+                digest(option.evidence.excerpt),
+                digest(
+                    [
+                        d.sha256,
+                        option.heading,
+                        option.text,
+                        option.cells,
+                        option.pages,
+                        option.conditions_locator,
+                        supported,
+                        [c.rule for c in claims[idx]],
+                    ]
+                ),
             )
+            citation = Citation(
+                citation_id=origin.identifier(
+                    trace, self.release.fingerprint, m.version_id, locator
+                ),
+                doc_id=m.logical_id,
+                version_id=m.version_id,
+                version=d.version,
+                locator=locator,
+            )
+            citation._origin = origin
+            citations.append(citation)
         if plan:
             texts.append(plan.formula)
         if any(unsafe_content(text) for text in texts):

@@ -52,7 +52,7 @@ from minhan.domain import (
 from minhan.manifest import GAZETTE, ORIGINAL, WORD
 from minhan.security import Account
 
-SCHEMA_REVISION = "0009_acl_sessions"
+SCHEMA_REVISION = "0010_citation_origin"
 metadata = MetaData(
     naming_convention={
         "ix": "ix_%(table_name)s_%(column_0_name)s",
@@ -298,6 +298,9 @@ citation_sources = Table(
     ),
     Column("locator", Text, nullable=False),
     Column("historical", Boolean, nullable=False),
+    Column("reference_date", Date),
+    Column("chunk_id", String(128)),
+    Column("witness", String(64)),
     Column("release_pin", String(64), nullable=False),
 )
 
