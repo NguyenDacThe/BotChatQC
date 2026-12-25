@@ -7,6 +7,7 @@ from uuid import UUID
 
 from minhan.applicability import Status, governing_predicates
 from minhan.intent import folded
+from minhan.tables import seniority_band
 
 
 class Kind(StrEnum):
@@ -421,20 +422,17 @@ def extract(q: str, body: str, table: bool) -> Fact | None:
             match = re.search(rf"\bit nhat {_DURATION} truoc\b", clause)
     elif kind == Kind.LEAVE:
         if table:
-            row = re.search(
-                r"\bso ngay nam (?:dieu kien )?(?:tu )?\d+ den duoi \d+ nam (\d+)\b", body
-            )
+            band = seniority_band(body)
+            years = re.findall(r"\b(\d{1,3}) nam\b", q)
             if (
-                not row
-                or "tham nien" not in body
-                or "nghi phep" not in body
+                not band
+                or len(years) != 1
+                or not band.contains(int(years[0]))
                 or re.search(r"\bnghi (?!phep)\w+", q)
-                or not re.search(r"\b\d+ nam\b", q)
-                or " dieu kien " in body
-                and not body[row.end() :].strip()
+                or re.search(r"\b(?:duoi|tren|tu|hon|gan|toi da|it nhat) \d+ nam\b", q)
             ):
                 return None
-            return fact(body, kind, row[1], "ngay")
+            return fact(body, kind, band.days, "ngay")
         if re.search(
             r"\b(?:nop|gui|luu|bao truoc|thong bao|xu ly|truoc \d+|sau \d+|don xin|don nghi|giay nghi)\b",
             clause,

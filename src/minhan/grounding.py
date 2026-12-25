@@ -16,6 +16,7 @@ from minhan.tables import (
     rate_answer,
     render_total,
     row_applies,
+    seniority_band,
     simple_heading,
     sum_request,
 )
@@ -155,8 +156,12 @@ def _range_matches(query: str, body: str) -> bool:
     # An aligned row must contain the requested point, including the lower
     # bound and excluding the upper bound. Header numbers cannot select rows.
     interval = _RANGE.search(body)
+    band = seniority_band(body)
     for value in re.findall(r"\b\d+\b", query):
-        if interval and (" diem " in query or f" {value} nam " in query):
+        if band and f" {value} nam " in query:
+            if len(value) > 3 or not band.contains(int(value)):
+                return False
+        elif interval and (" diem " in query or f" {value} nam " in query):
             if not int(interval[1]) <= int(value) < int(interval[2]):
                 return False
         elif f" {value} " not in body:
@@ -398,20 +403,21 @@ def _matches(q: str, p: "Passage", sentence: str) -> bool:
             return False
     if " nghi phep " in q and " nghi phep " not in body:
         return False
+    has_range = bool(_RANGE.search(body) or seniority_band(body))
     for threshold in re.findall(
         r"\b(?:duoi|tren|tu|it nhat|toi da|toi thieu|sau|truoc|du) \d+ (?:nam|thang|ngay|gio|trieu|vnd)\b",
         q,
     ):
-        if threshold not in body and not (_RANGE.search(body) and threshold.startswith("du ")):
+        if threshold not in body and not (has_range and threshold.startswith("du ")):
             return False
     for condition in re.findall(r"\b(?:neu|khi|voi dieu kien) (.+?) thi\b", q):
-        if _RANGE.search(body):
+        if has_range:
             condition = re.sub(r"^(?:da )?du \d+ nam\b", "", condition).strip()
         if condition and condition not in context:
             return False
     for unit in re.findall(rf"\b(?:bao nhieu|may|so) ({_UNITS})\b", q):
         if not re.search(rf"\b\d+ {unit}\b", body) and not (
-            " so " + unit + " " in body and _RANGE.search(body)
+            " so " + unit + " " in body and has_range
         ):
             return False
     if any(f" {u} " in q and f" {u} " not in body for u in ("vnd", "usd", "phan tram")):

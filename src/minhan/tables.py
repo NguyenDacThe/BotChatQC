@@ -402,6 +402,41 @@ _REQUIREMENT = re.compile(
 )
 
 
+@dataclass(frozen=True)
+class SeniorityBand:
+    minimum: int
+    stop: int | None
+    days: str
+    condition: str
+
+    def contains(self, years: int) -> bool:
+        return self.minimum <= years and (self.stop is None or years < self.stop)
+
+
+# The measure is the value column AFTER the band. Neither years nor
+# a number in the condition column can stand in for entitlement days.
+_BAND_ROW = re.compile(
+    r"\bso ngay nam (?P<header>dieu kien )?"
+    r"(?:(?:tu )?(?P<lo>\d{1,3}) (?:den|toi) duoi (?P<hi>\d{1,3}) nam|"
+    r"duoi (?P<upper>\d{1,3}) nam|(?:tu )?(?P<lower>\d{1,3}) nam tro len)"
+    r" (?P<days>\d{1,3})\b(?P<condition>.*)$"
+)
+
+
+def seniority_band(body: str) -> SeniorityBand | None:
+    row = _BAND_ROW.search(body)
+    if not row or "tham nien" not in body or "nghi phep" not in body:
+        return None
+    condition = row["condition"].strip()
+    if row["header"] and not condition:
+        return None
+    low = int(row["lo"] or row["lower"] or 0)
+    high = int(row["hi"] or row["upper"]) if row["hi"] or row["upper"] else None
+    if high is not None and high <= low:
+        return None
+    return SeniorityBand(low, high, row["days"], condition)
+
+
 def row_applies(q: str, text: str) -> bool:
     if " — " in text:
         header, row = text.split(" — ", 1)

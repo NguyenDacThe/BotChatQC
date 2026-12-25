@@ -132,3 +132,34 @@ def test_compound_and_explicit_temporal_calculation() -> None:
         assert not selection(proposal("35 giờ/tuần", "duration", "105", "gio", "tuan")).confirms(
             out
         )
+
+
+@pytest.mark.parametrize(
+    ("years", "index", "days"),
+    [
+        (1, 0, "11"),
+        (3, 0, "11"),
+        (4, 1, "14"),
+        (7, 1, "14"),
+        (8, 2, "19"),
+        (11, 2, "19"),
+        (19, 2, "19"),
+    ],
+)
+def test_seniority_boundaries(years: int, index: int, days: str) -> None:
+    header = "Bảng phép năm. Thâm niên Số ngày/năm Điều kiện — "
+    rows = [
+        example(header + label + " Làm đủ năm")
+        for label in ("Dưới 4 năm 11", "Từ 4 đến dưới 8 năm 14", "Từ 8 năm trở lên 19")
+    ]
+    q = f"Có {years} năm thâm niên làm đủ năm được mấy ngày phép?"
+    for i in range(3):
+        out = verified_claims(q, rows, [i], False)
+        if index == i:
+            assert out[i][0].evidence.value == days and "Làm đủ năm" in out[i][0].text
+        else:
+            assert not out
+    assert not verified_claims(q.replace("làm", "chưa làm"), rows, [index], False)
+    assert not verified_claims(q.replace("năm thâm", "tháng thâm"), rows, [index], False)
+    overlapping = example(header + "Từ 1 năm trở lên 23 Làm đủ năm")
+    assert not verified_claims(q, [*rows, overlapping], [index], False)
