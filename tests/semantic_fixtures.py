@@ -2,7 +2,8 @@
 
 from minhan.applicability import Status
 from minhan.facts import Kind
-from minhan.semantic import EvidenceClaim, SemanticQuery
+from minhan.intent import SpeechAct, independent_questions
+from minhan.semantic import EvidenceClaim, PlanProposal, ProposedPart, SemanticQuery
 
 
 def proposal(
@@ -32,3 +33,28 @@ def proposal(
 
 def selection(*items: EvidenceClaim) -> SemanticQuery:
     return SemanticQuery(speech_act="ask", ambiguous=False, claims=list(items))
+
+
+def policy_plan(question: str) -> PlanProposal:
+    """Replay the policy premise of existing retrieval and selector tests."""
+    return PlanProposal(
+        parts=[
+            ProposedPart(
+                span=span,
+                intent="policy",
+                speech_act=SpeechAct.ASK,
+                actor="",
+                action="",
+                subject="",
+                conditions=[],
+                amounts=[],
+                dependent=False,
+                missing="",
+            )
+            for span in independent_questions(question) or (question.strip(),)
+        ]
+    )
+
+
+async def replay_policy(_settings: object, question: str) -> PlanProposal:
+    return policy_plan(question)

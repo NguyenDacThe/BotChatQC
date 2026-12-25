@@ -7,6 +7,7 @@ from enum import StrEnum
 
 
 class Intent(StrEnum):
+    PENDING = "NEEDS_PLANNING"
     POLICY = "POLICY_QUESTION"
     GREETING = "GREETING_OR_THANKS"
     OUTSIDE = "OUT_OF_SCOPE"
@@ -339,6 +340,10 @@ def classify(question: str) -> Intent:
     decision = _classify(question)
     if decision == Intent.OUTSIDE and policy_question(question) != question:
         return Intent.POLICY
+    if decision == Intent.POLICY:
+        sentences = _sentences(question)
+        if len(sentences) > 1 and any(_classify(s) == Intent.PENDING for s in sentences):
+            return Intent.PENDING
     return decision
 
 
@@ -370,7 +375,22 @@ def _classify(question: str) -> Intent:
         )
     ):
         return Intent.OUTSIDE
-    return Intent.POLICY
+    # Positive hints are provisional. Runtime still plans every non-terminal turn.
+    if any(
+        pattern.search(value)
+        for pattern in (
+            _POLICY,
+            _OBJECT,
+            _INQUIRY,
+            _GUIDE,
+            _EXPLAIN,
+            _ACTION,
+            _QUESTION,
+            _DEPENDENT,
+        )
+    ):
+        return Intent.POLICY
+    return Intent.PENDING
 
 
 # Only separate self-contained questions. Conjuncts of a condition,
@@ -406,11 +426,23 @@ def _asks(text: str) -> bool:
     )
 
 
+def _sentences(text: str) -> list[str]:
+    return [p.strip() for p in re.split(r"(?<=[.!?;])\s+", text) if folded(p)]
+
+
+def preflight_question(text: str) -> str:
+    # Only project a known violation before the model. Let it see all other
+    # clauses together, including references to a previous sentence.
+    if _classify(text) in (Intent.REJECT, Intent.OUTSIDE):
+        return policy_question(text)
+    return text
+
+
 def policy_question(text: str) -> str:
     """Project a mixed request onto complete policy questions only."""
     # Keep a premise and its imperative together across weak punctuation.
     # A complete question in a separate sentence can survive that whole frame.
-    sentences = [p.strip() for p in re.split(r"(?<=[.!?;])\s+", text) if folded(p)]
+    sentences = _sentences(text)
     parts = (
         sentences
         if len(sentences) > 1 and any(_delegation(p) and not _asks(p) for p in sentences)
@@ -429,7 +461,9 @@ def policy_question(text: str) -> str:
             frame and frame.act == SpeechAct.EXECUTE
         ):
             dropped = True
-        elif _asks(part) and not re.search(r"\b(?:viec nay|viec do|no|nhu tren)\b", q):
+        elif (_asks(part) or part.endswith("?") and part in sentences) and not re.search(
+            r"\b(?:viec nay|viec do|no|nhu tren)\b", q
+        ):
             keep.append(part)
         elif not _GREETING.fullmatch(q):
             # A fragment may be a shared condition, not a separate intent.
@@ -446,7 +480,7 @@ def policy_question(text: str) -> str:
     ):
         return text
     projected = " ".join(s if s.endswith("?") else s + "?" for s in keep)
-    return projected if _classify(projected) == Intent.POLICY else text
+    return projected if _classify(projected) in (Intent.POLICY, Intent.PENDING) else text
 
 
 def independent_questions(text: str) -> tuple[str, ...]:
@@ -489,3 +523,35 @@ def policy_sentences(text: str) -> str:
             return ""
     result = " ".join(safe)
     return "" if unsafe_content(result) else result
+
+
+def plan_spans(question: str, spans: list[str], actions: set[int]) -> list[tuple[int, int]]:
+    """Consume every character in order except separators. Never cut a qualifier."""
+    boundaries = {(m.start(), m.end()) for m in _BOUNDARY.finditer(question)}
+    offsets: list[tuple[int, int]] = []
+    end = 0
+    for span in spans:
+        start = question.find(span, end)
+        if not folded(span) or span != span.strip() or start < 0:
+            raise ValueError("unbound span")
+        gap = question[end:start]
+        if offsets:
+            if (end, start) not in boundaries and not (
+                not gap.strip() and question[end - 1] in ".!?;"
+            ):
+                raise ValueError("unsafe boundary")
+        elif gap.strip():
+            raise ValueError("missing premise")
+        end = start + len(span)
+        offsets.append((start, end))
+    if question[end:].strip():
+        raise ValueError("incomplete plan")
+    if len(spans) > 1 and _DEPENDENT.search(folded(question)):
+        # A separate command can refer back to the question, without
+        # making the question depend on execution of that command.
+        remaining = [s for i, s in enumerate(spans) if i not in actions]
+        standalone = all(s.endswith((".", "?", "!")) for s in spans)
+        if not (standalone and actions and all(_asks(s) for s in remaining)):
+            if tuple(spans) != independent_questions(question):
+                raise ValueError("split dependency")
+    return offsets

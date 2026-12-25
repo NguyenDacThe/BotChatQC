@@ -17,7 +17,7 @@ from minhan.manifest import ValidatedCorpus
 from minhan.release import Release
 from minhan.semantic import SemanticQuery
 from tests.helpers import AS_OF, USER
-from tests.semantic_fixtures import proposal
+from tests.semantic_fixtures import proposal, replay_policy
 from tests.test_blockers import LINES, table
 from tests.test_postgres import fixture_corpus
 
@@ -53,6 +53,7 @@ def setup_runtime(
     repo.as_of = AS_OF
     monkeypatch.setattr(Runtime, "scope", AsyncMock(return_value=scope))
     monkeypatch.setattr("minhan.live.reserve", lambda s: None)
+    monkeypatch.setattr("minhan.live.propose_plan", replay_policy)
     monkeypatch.setattr(
         "minhan.live.read_passages",
         lambda s, d: LINES

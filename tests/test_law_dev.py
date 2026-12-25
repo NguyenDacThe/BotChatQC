@@ -23,7 +23,7 @@ from scripts.ingest import filename, stage
 from scripts.seed_personas import seed
 from scripts.stage_law import pin_parts, validate_pages
 from tests.helpers import AS_OF, USER
-from tests.semantic_fixtures import proposal, selection
+from tests.semantic_fixtures import proposal, replay_policy, selection
 from tests.test_postgres import fixture_corpus, migrate
 
 origin, normal = fixture_corpus().documents
@@ -355,6 +355,7 @@ async def test_two_provisions_combined_answer_and_partial_rollback(
         assert scope and scope.mappings == (mapping(f), mapping(a), mapping(b))
         assert not await runtime.scope(repo, "token", principal, True)
         monkeypatch.setattr("minhan.live.reserve", lambda s: None)
+        monkeypatch.setattr("minhan.live.propose_plan", replay_policy)
         monkeypatch.setattr(
             "minhan.live.read_passages",
             lambda s, d: ["Điều 1. Phiếu", internal, "Điều 2. Kết thúc"],

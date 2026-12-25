@@ -28,7 +28,7 @@ from scripts.ingest import run as run_ingest
 from scripts.retrieval_dev import score
 from scripts.seed_personas import seed
 from tests.helpers import AS_OF, PASSWORD, USER, chunk, record
-from tests.semantic_fixtures import proposal, selection
+from tests.semantic_fixtures import policy_plan, proposal, selection
 from tests.test_postgres import fixture_corpus, migrate
 
 
@@ -340,6 +340,7 @@ async def test_publish_chat_revoke_withdraw(
         runtime = Runtime(live, corpus, release)
         monkeypatch.setattr(Runtime, "load", classmethod(lambda cls, s: runtime))
         monkeypatch.setattr("minhan.live.read_passages", lambda s, d: lines)
+        planner_calls: list[str] = []
         reservations: list[int] = []
         monkeypatch.setattr("minhan.live.reserve", lambda s: reservations.append(1))
         requests = []
@@ -360,6 +361,26 @@ async def test_publish_chat_revoke_withdraw(
                 )
                 return httpx.Response(200, json={"code": 0, "data": {"total": 1, "docs": [doc]}})
             payload = json.loads(request.content)
+            if (
+                payload.get("response_format", {}).get("json_schema", {}).get("name")
+                == "query_plan"
+            ):
+                data = json.loads(payload["messages"][1]["content"])
+                assert set(data) == {"question"} and reservations
+                planner_calls.append(data["question"])
+                planned = policy_plan(data["question"])
+                return httpx.Response(
+                    200,
+                    json={
+                        "usage": {"prompt_tokens": 7, "completion_tokens": 3},
+                        "choices": [
+                            {
+                                "finish_reason": "stop",
+                                "message": {"content": planned.model_dump_json()},
+                            }
+                        ],
+                    },
+                )
             requests.append(request.url.path)
             if request.url.path.endswith("/retrieval"):
                 assert set(payload["dataset_ids"]) == {"G-NS", "G-ALL"} or payload[
@@ -469,6 +490,7 @@ async def test_publish_chat_revoke_withdraw(
                     and not requests
                     and not reservations
                 )
+            assert not planner_calls
             original = content
             for n, (question, content, expected) in enumerate(binding_cases):
                 chunk_id = f"case-{n}"
@@ -476,6 +498,7 @@ async def test_publish_chat_revoke_withdraw(
                 before = len(requests)
                 result = await c.post("/api/v1/chat", json=body | dict(question=question))
                 assert result.status_code == 200 and len(requests) == before + 2
+                assert len(planner_calls) == n + 1
                 response = result.json()
                 if expected:
                     assert response["status"] == "answered" and expected in response["answer"]
@@ -533,7 +556,13 @@ async def test_publish_chat_revoke_withdraw(
                 assert trace.metadata["acl_version"] == release.acl
                 assert trace.metadata["model_usage"] == "OBSERVED"
                 assert trace.metadata["model_ref"] == digest("selector-fixture")
-                assert trace.metadata["input_tokens"] == 13 and trace.metadata["output_tokens"] == 4
+                assert (
+                    trace.metadata["query_plan_tokens"] == 10
+                    and trace.metadata["selection_tokens"] == 17
+                )
+                assert trace.metadata["input_tokens"] == 20 and trace.metadata["output_tokens"] == 7
+                assert trace.metadata["reservations"] == 2
+                assert trace.metadata["plan_validation"] == "BOUND"
                 assert trace.metadata["cost"] == "UNKNOWN"
                 assert {
                     "authentication",

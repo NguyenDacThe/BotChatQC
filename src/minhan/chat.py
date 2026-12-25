@@ -1,4 +1,5 @@
 import re
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from importlib.metadata import version
 from typing import Literal
@@ -18,13 +19,13 @@ from minhan.intent import (
     Intent,
     folded,
     independent_questions,
-    policy_question,
+    preflight_question,
     unsafe_content,
 )
 from minhan.llm import Budget, Candidate, ModelPort, VerifierPort
 from minhan.observability import CURRENT, mark
 from minhan.security import Repository
-from minhan.semantic import QueryPlan
+from minhan.semantic import PlanProposal, QueryPlan
 
 
 class Citation(BaseModel):
@@ -102,6 +103,9 @@ class ChatReply(BaseModel):
 def route(question: str | QueryPlan, request_id: UUID, profile_id: str) -> ChatReply | None:
     mark("intent")
     intent = (QueryPlan.parse(question) if isinstance(question, str) else question).intent
+    if intent == Intent.PENDING:
+        # Missing planner is a dependency failure, never authorization to search.
+        raise ServiceError(ErrorCode.UNAVAILABLE)
     mark("guardrail")
     if turn := CURRENT.get():
         turn.metadata.update(
@@ -138,6 +142,7 @@ class FixturePipeline:
     model: ModelPort
     verifier: VerifierPort
     budget: Budget
+    planner: Callable[[str], PlanProposal]
 
     async def answer(
         self,
@@ -164,13 +169,17 @@ class FixturePipeline:
                 citations=[],
                 profile_id=profile_id,
             )
-        question = policy_question(question)
+        question = preflight_question(question)
         requested = explicit_sources(question)
         search = restrict_sources(scope, requested)
         if search is None:
             if turn:
                 turn.decision("SOURCE_OUTSIDE_SCOPE")
             return await self._refuse(repo, token_hash, principal, scope, request_id, profile_id)
+        query = QueryPlan.bind(question, self.planner(question))
+        if early := route(query, request_id, profile_id):
+            return early
+        question = query.question
         mark("retrieval")
         evidence = await self.retrieval.retrieve(question, search)
         mark("alignment")

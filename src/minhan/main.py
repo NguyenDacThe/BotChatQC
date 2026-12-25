@@ -33,13 +33,14 @@ from minhan.chat import (
 from minhan.config import Settings
 from minhan.db import PostgresRepository, citation_sources, engine_for, request_trace
 from minhan.domain import NEUTRAL_REFUSAL, PERSONAS, ErrorCode, Persona, Principal, ServiceError
-from minhan.intent import policy_question
+from minhan.intent import Intent, preflight_question
 from minhan.kb import source
 from minhan.live import STAGE, STAGES, USAGE, Runtime, historical
 from minhan.observability import CURRENT, TraceMiddleware
 from minhan.readiness import probe_database, probe_ragflow
 from minhan.release import select_versions
 from minhan.security import AuthService, Repository, hash_token
+from minhan.semantic import QueryPlan
 
 logger = logging.getLogger("minhan.request")
 bearer = HTTPBearer(auto_error=False)
@@ -503,7 +504,7 @@ def create_app(
                     kb_version=runtime.release.fingerprint, acl_version=runtime.release.acl
                 )
         async with asyncio.timeout_at(request.state.deadline):
-            body = body.model_copy(update={"question": policy_question(body.question)})
+            body = body.model_copy(update={"question": preflight_question(body.question)})
             reply = await answer(request, body, access)
             try:
                 if (
@@ -644,6 +645,16 @@ def create_app(
                     )
                 usage = USAGE.get()
                 if usage and (turn := CURRENT.get()):
+                    # Report a total only if every dispatched operation returned usage.
+                    if any(
+                        call in turn.metadata and count not in turn.metadata
+                        for call, count in (
+                            ("planner_calls", "query_plan_tokens"),
+                            ("selector_calls", "selection_tokens"),
+                        )
+                    ):
+                        usage = None
+                if usage and (turn := CURRENT.get()):
                     turn.metadata.update(
                         model_usage="OBSERVED", input_tokens=usage[0], output_tokens=usage[1]
                     )
@@ -665,9 +676,11 @@ def create_app(
                             )
                         )
         async with asyncio.timeout(pipeline.budget.timeout_seconds):
-            early = route(body.question, request.state.request_id, config.profile_id)
-            if early:
-                return early
+            query = QueryPlan.parse(body.question)
+            if query.intent not in (Intent.POLICY, Intent.PENDING):
+                early = route(query, request.state.request_id, config.profile_id)
+                if early:
+                    return early
             return await pipeline.answer(
                 access.repo,
                 access.token_hash,

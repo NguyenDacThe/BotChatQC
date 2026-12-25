@@ -1,6 +1,6 @@
-"""One untrusted extraction. Only server-bound Claim instances can be rendered."""
+"""Bind untrusted planning and evidence proposals to caller and source text."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -13,7 +13,8 @@ from minhan.intent import (
     classify,
     folded,
     independent_questions,
-    policy_question,
+    plan_spans,
+    preflight_question,
     requests,
 )
 from minhan.quantity import Calculation, Quantity, quantities
@@ -100,6 +101,27 @@ class SemanticQuery(BaseModel):
         return not remaining
 
 
+class ProposedPart(BaseModel):
+    """One complete request, including all dependent clauses and operands."""
+
+    model_config = EvidenceClaim.model_config
+    span: str = Field(min_length=1, max_length=4000, repr=False)
+    intent: Literal["policy", "outside", "greeting", "reject"]
+    speech_act: SpeechAct
+    actor: str = Field(max_length=128)
+    action: str = Field(max_length=128)
+    subject: str = Field(max_length=256)
+    conditions: list[str] = Field(max_length=8)
+    amounts: list[str] = Field(max_length=8)
+    dependent: bool
+    missing: Literal["", "reference", "grade", "region", "seniority", "quantity", "condition"]
+
+
+class PlanProposal(BaseModel):
+    model_config = EvidenceClaim.model_config
+    parts: list[ProposedPart] = Field(min_length=1, max_length=8)
+
+
 @dataclass(frozen=True)
 class QueryPart:
     span: str
@@ -109,6 +131,12 @@ class QueryPart:
     subject: str
     measure: Fact
     quantities: tuple[Quantity, ...]
+    start: int = 0
+    end: int = 0
+    conditions: tuple[str, ...] = ()
+    dependent: bool = False
+    missing: str = ""
+    intent: Intent = Intent.POLICY
 
     @classmethod
     def parse(cls, span: str) -> "QueryPart":
@@ -149,10 +177,11 @@ class QueryPlan:
     question: str
     intent: Intent
     parts: tuple[QueryPart, ...]
+    segments: tuple[QueryPart, ...] = ()
 
     @classmethod
     def parse(cls, original: str) -> "QueryPlan":
-        question = policy_question(original)
+        question = preflight_question(original)
         intent = classify(question)
         # Conditions and shared operands stay in a single dependent group.
         spans = independent_questions(question) if intent == Intent.POLICY else ()
@@ -160,6 +189,76 @@ class QueryPlan:
         if intent == Intent.POLICY and any(p.speech_act == SpeechAct.EXECUTE for p in parts):
             intent = Intent.OUTSIDE
         return cls(original, question, intent, parts)
+
+    @classmethod
+    def bind(cls, question: str, proposal: PlanProposal) -> "QueryPlan":
+        """Only exact source slices can reach search. The proposal has no ACL fields."""
+        actions = {
+            i for i, item in enumerate(proposal.parts) if item.speech_act == SpeechAct.EXECUTE
+        }
+        offsets = plan_spans(question, [item.span for item in proposal.parts], actions)
+        segments = []
+        for item, (start, end) in zip(proposal.parts, offsets, strict=True):
+            span = question[start:end]
+            slots = [item.actor, item.action, item.subject, *item.conditions, *item.amounts]
+            if any(value not in span for value in slots) or any(
+                not value.strip() for value in item.conditions + item.amounts
+            ):
+                raise ValueError("invented slot")
+            part = QueryPart.parse(span)
+            if item.amounts and item.amounts != [q.span for q in part.quantities]:
+                raise ValueError("unbound amounts")
+            intent = {
+                "policy": Intent.POLICY,
+                "outside": Intent.OUTSIDE,
+                "greeting": Intent.GREETING,
+                "reject": Intent.REJECT,
+            }[item.intent]
+            if item.speech_act == SpeechAct.EXECUTE and intent != Intent.REJECT:
+                intent = Intent.OUTSIDE
+            if classify(span) == Intent.REJECT:
+                raise ValueError("unsafe segment")
+            segments.append(
+                replace(
+                    part,
+                    start=start,
+                    end=end,
+                    actor=item.actor,
+                    action=item.action,
+                    subject=item.subject,
+                    speech_act=item.speech_act,
+                    intent=intent,
+                    conditions=tuple(item.conditions),
+                    dependent=item.dependent,
+                    missing=item.missing,
+                )
+            )
+        keep = tuple(p for p in segments if p.intent == Intent.POLICY)
+        if keep:
+            # A dropped fragment at a weak boundary could be a qualification
+            # of the adjacent request. Never turn it into an unconditional claim.
+            for i, segment in enumerate(segments):
+                if segment.intent == Intent.POLICY:
+                    continue
+                separate = (i == 0 or segments[i - 1].span.endswith((".", "?", "!", ";"))) and (
+                    i == len(segments) - 1 or segment.span.endswith((".", "?", "!", ";"))
+                )
+                if not separate and (
+                    segment.dependent
+                    or segment.conditions
+                    or segment.quantities
+                    or segment.measure.negative
+                    or segment.measure.conditions
+                    or any(c.isdecimal() for c in segment.span)
+                ):
+                    raise ValueError("detached condition")
+            projected = question if len(keep) == len(segments) else " ".join(p.span for p in keep)
+            if classify(projected) in (Intent.REJECT, Intent.OUTSIDE, Intent.GREETING):
+                raise ValueError("conflicting projection")
+            return cls(question, projected, Intent.POLICY, keep, tuple(segments))
+        intents = {p.intent for p in segments}
+        decision = next(i for i in (Intent.REJECT, Intent.OUTSIDE, Intent.GREETING) if i in intents)
+        return cls(question, "", decision, (), tuple(segments))
 
     @property
     def independent(self) -> tuple[str, ...]:

@@ -29,7 +29,7 @@ from scripts import langfuse_local
 from scripts.ingest import filename, stage
 from scripts.seed_personas import seed
 from tests.helpers import AS_OF, PASSWORD, USER, FixtureModel, record
-from tests.semantic_fixtures import proposal, selection
+from tests.semantic_fixtures import proposal, replay_policy, selection
 from tests.test_api import BODY, HEADERS, authenticated_repo, client_for
 from tests.test_blockers import LINES, table
 from tests.test_postgres import fixture_corpus, migrate
@@ -108,6 +108,7 @@ async def test_selector_is_not_proof(
         Runtime, "scope", AsyncMock(return_value=AuthorizedScope(USER, 1, AS_OF, (m,)))
     )
     monkeypatch.setattr("minhan.live.reserve", lambda s: None)
+    monkeypatch.setattr("minhan.live.propose_plan", replay_policy)
     monkeypatch.setattr(
         "minhan.live.read_passages", lambda s, d: ["Điều 1. Nội dung", passage, "Điều 2. Khác"]
     )
@@ -225,6 +226,7 @@ async def test_clarification_recheck(
         )
         monkeypatch.setattr(Runtime, "load", classmethod(lambda cls, s: rt))
         monkeypatch.setattr("minhan.live.reserve", lambda s: None)
+        monkeypatch.setattr("minhan.live.propose_plan", replay_policy)
         monkeypatch.setattr("minhan.live.read_passages", lambda s, d: LINES)
         monkeypatch.setattr("minhan.live.RAGFlowGateway.retrieve", AsyncMock(return_value=(hit,)))
         if timing in {"after_audit", "epoch", "session"}:

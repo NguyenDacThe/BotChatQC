@@ -26,7 +26,7 @@ from scripts.ocr_law import checkpoint
 from scripts.seed_personas import seed
 from scripts.stage_law import stage as stage_law
 from tests.helpers import AS_OF, USER, record
-from tests.semantic_fixtures import proposal, selection
+from tests.semantic_fixtures import proposal, replay_policy, selection
 from tests.test_postgres import fixture_corpus, migrate
 
 TITLE = "Chi theo vùng (VND/người)"
@@ -318,6 +318,7 @@ async def test_provision_rollback(test_database_dsn: str, monkeypatch: pytest.Mo
         assert law.doc_id not in select_versions(corpus, tomorrow, False, full)
         assert (await runtime.scope(repo, "token", principal, False)) == scoped
         monkeypatch.setattr("minhan.live.reserve", lambda s: None)
+        monkeypatch.setattr("minhan.live.propose_plan", replay_policy)
         monkeypatch.setattr(
             "minhan.live.choose", AsyncMock(return_value=selection(proposal(excerpt)))
         )
@@ -361,6 +362,7 @@ async def test_runtime_rate_and_empty_selection(old: bool, monkeypatch: pytest.M
     grant = AsyncMock(return_value=scope)
     monkeypatch.setattr(Runtime, "scope", grant)
     monkeypatch.setattr("minhan.live.reserve", lambda s: None)
+    monkeypatch.setattr("minhan.live.propose_plan", replay_policy)
     monkeypatch.setattr("minhan.live.read_passages", lambda s, d: LINES)
     fetch = AsyncMock(return_value=(Evidence(m, "row", HTML),))
     choose = AsyncMock(return_value=selection())
@@ -412,6 +414,7 @@ async def test_authorized_zone_and_total(monkeypatch: pytest.MonkeyPatch) -> Non
     grant = AsyncMock(return_value=AuthorizedScope(USER, 1, AS_OF, (m,)))
     monkeypatch.setattr(Runtime, "scope", grant)
     monkeypatch.setattr("minhan.live.reserve", lambda s: None)
+    monkeypatch.setattr("minhan.live.propose_plan", replay_policy)
     monkeypatch.setattr("minhan.live.read_passages", lambda s, d: LINES)
     gateway = AsyncMock(return_value=(hit,))
     monkeypatch.setattr("minhan.live.RAGFlowGateway.retrieve", gateway)
