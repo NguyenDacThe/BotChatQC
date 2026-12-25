@@ -43,7 +43,7 @@ from minhan.domain import (
 )
 from minhan.evidence import EvidencePack
 from minhan.evidence import Passage as Passage
-from minhan.facts import Claim
+from minhan.facts import Claim, Kind
 from minhan.grounding import independent_claims, operational, verified_claims
 from minhan.intent import (
     Intent,
@@ -72,6 +72,7 @@ from minhan.tables import (
     missing_rate_input,
     rate_answer,
     render_total,
+    seniority_band,
     sum_request,
 )
 from minhan.tables import describe_cell as describe_cell
@@ -179,22 +180,25 @@ def condition_question(part: QueryPart, choices: list[Passage]) -> str | None:
         if prompt:
             return prompt
     if (
-        re.search(r"\b(?:phep nam|nghi phep)\b", q)
+        part.measure.kind == Kind.LEAVE
+        and re.search(r"\b(?:phep nam|nghi phep)\b", q)
         and re.search(r"\b(?:may|bao nhieu|so) ngay\b", q)
+        and not any(amount.unit == "nam" for amount in part.quantities)
         and not re.search(r"\b\d+ nam\b", q)
         and any(
-            "tham nien" in folded(p.text) and "phep" in folded(p.text) and " — " in p.text
+            " — " in p.text
+            and (
+                seniority_band(folded(p.text))
+                or (
+                    "phep nam theo tham nien" in folded(p.text)
+                    and re.fullmatch(r"\d+ nam", folded(p.text.split(" — ")[-1]))
+                )
+            )
             for p in choices
         )
     ):
         return "Bạn đã làm việc được bao nhiêu năm?"
-    return {
-        "grade": "Bạn muốn tra cho cấp bậc nào?",
-        "region": "Bạn muốn tra cho vùng nào?",
-        "seniority": "Bạn đã làm việc được bao nhiêu năm?",
-        "quantity": "Bạn muốn tính cho số lượng bao nhiêu?",
-        "condition": "Bạn có thể nói rõ trường hợp cần áp dụng không?",
-    }.get(part.missing)
+    return None
 
 
 def prioritize_parts(choices: list[Passage], parts: list[str]) -> list[Passage]:
@@ -923,7 +927,7 @@ class Runtime:
         question = query.question
         question_clean = clean(question)
         independent = query.independent
-        if any(part.missing == "reference" for part in query.parts):
+        if any(part.missing == "reference" and part.unresolved_reference for part in query.parts):
             if turn:
                 turn.decision("MISSING_REFERENCE")
             mark("render")
@@ -1116,14 +1120,36 @@ class Runtime:
         pack = EvidencePack.bind(query, search, choices, plan, bool(pair))
         if not pack.covered(choices):
             return decline("INCOMPLETE_SOURCES")
+        if len(query.parts) == 1 and query.parts[0].unresolved_reference:
+            return refusal.model_copy(
+                update={
+                    "status": "clarification",
+                    "answer": "Bạn muốn hỏi về chính sách hoặc thủ tục nào?",
+                }
+            )
         # Decide over the complete, authorized table before exact-row filtering.
         # One shared condition is asked once, even when multiple spans depend on it.
-        table_parts = []
+        table_parts: list[Passage] = []
         prompts: dict[str, list[list[Passage]]] = {}
+        visible = {m.logical_id for m in search.mappings}
         for group in pack.groups:
             part = group.part.span
-            eligible = [p for p in choices if group.accepts(p)]
-            if not eligible or plan or sum_request(part):
+            eligible = [
+                p
+                for p in choices
+                if group.accepts(p)
+                and operational(p, search)
+                and not p.evidence.mapping.provision_key
+                and explicit_sources(p.heading + " " + p.text) <= visible
+            ]
+            if independent and group.required:
+                table_parts.extend(p for p in eligible if p.rates and p.reference in group.required)
+                continue
+            if (
+                not eligible
+                or plan
+                or not group.sources.issubset(p.evidence.mapping.logical_id for p in eligible)
+            ):
                 continue
             rows, exact = focus_rates(part, eligible)
             if exact:
@@ -1142,7 +1168,7 @@ class Runtime:
                     for p in dict.fromkeys(
                         item for group_rows in prompts[question_back] for item in group_rows
                     )
-                    if p.rates
+                    if p.rates or seniority_band(folded(p.text))
                 ]
             mark("render")
             return refusal.model_copy(update={"status": "clarification", "answer": question_back})
@@ -1209,8 +1235,10 @@ class Runtime:
         choices.sort(key=lambda p: (bool(p.rates), relevance(p)), reverse=True)
         if focus:
             choices = prioritize_parts(choices, parts[-2:])
-        while choices and sum(len(p.text) for p in choices) > self.settings.max_context_chars:
-            choices.pop()
+        # Keep the conflict set intact for verification. A removed
+        # alternative must never make an ambiguous amount unique.
+        aligned = choices.copy()
+        choices = pack.fit(choices, self.settings.max_context_chars)
         if not choices or not pack.covered(choices):
             return decline("NO_SAFE_CONTEXT")
         if plan:
@@ -1241,7 +1269,7 @@ class Runtime:
             return decline("UNSUPPORTED_EVIDENCE")
         if pair and {bool(choices[i].evidence.mapping.provision_key) for i in indices} != set(pair):
             return decline("INCOMPLETE_PAIR")
-        if not indices or (
+        if (not indices and not (independent and any(g.required for g in pack.groups))) or (
             choices[0].rates
             and not direct
             and not independent
@@ -1260,7 +1288,13 @@ class Runtime:
         links: dict[int, set[tuple[int, Claim]]] = {}
         claims = (
             {}
-            if table_parts or (independent and proposal and proposal.parts and not pair)
+            if table_parts
+            or (
+                independent
+                and proposal
+                and not pair
+                and (proposal.parts or any(g.required for g in pack.groups))
+            )
             else verified_claims(
                 question_clean,
                 choices,
@@ -1272,13 +1306,13 @@ class Runtime:
             )
         )
         if not claims and proposal and independent and not pair:
-            claims, absent = independent_claims(
-                independent, choices, proposal, search, reviewed, links
-            )
+            claims, absent = independent_claims(pack, choices, proposal, reviewed, links, aligned)
             missing += absent
+            # Only verified groups can contribute indices or citations.
+            indices = list(claims)
         if not claims:
             return decline("UNSUPPORTED_EVIDENCE")
-        if proposal is not None and not proposal.confirms(claims):
+        if proposal is not None and not links and not proposal.confirms(claims):
             return decline("SEMANTIC_MISMATCH")
         witnesses = pack.bind_claims(choices, claims, links)
         if not witnesses or set(indices) != set(claims):
@@ -1338,6 +1372,10 @@ class Runtime:
             )
             citation._origin = origin
             citations.append(citation)
+            for j, pairs in links.items():
+                group = pack.groups[j]
+                if group.formula and idx == max({i for i, _ in pairs}, key=indices.index):
+                    texts.append(group.formula)
         if plan:
             texts.append(plan.formula)
         if any(unsafe_content(text) for text in texts):

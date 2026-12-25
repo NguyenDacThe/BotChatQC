@@ -258,6 +258,7 @@ def missing_rate_input(question: str, rates: set[Rate]) -> str | None:
         missing.append("số ngày hoặc đêm")
     if not missing:
         return None
+    matches = []
     for rate in rates:
         probe = q
         if "cấp bậc" in missing:
@@ -266,9 +267,31 @@ def missing_rate_input(question: str, rates: set[Rate]) -> str | None:
             probe += " vung " + rate.zone
         if not re.search(r"\b(?:ngay|dem)\b", probe, re.I):
             probe += " moi " + folded(rate.period)
-        if rate.single_lookup(probe):
-            return "Bạn cho biết " + " và ".join(missing) + " để tra định mức được không?"
-    return None
+        if rate_answer(rate, probe):
+            matches.append(rate)
+    if not matches:
+        return None
+    # Compare the same measure with other axes fixed. Equal values do
+    # not prove a decision, and conflicting cells cannot be resolved by
+    # asking about a different dimension.
+    cells = {(r.item, r.period, r.unit, r.band, r.zone) for r in matches}
+    if len(cells) != len(matches):
+        return None
+    for axis in ("cấp bậc", "vùng"):
+        if axis not in missing:
+            continue
+        groups: dict[tuple[str, ...], set[str]] = {}
+        for r in matches:
+            fixed = r.zone if axis == "cấp bậc" else r.band
+            groups.setdefault((r.item, r.period, r.unit, fixed), set()).add(r.amount)
+        # A single bounded grade band still has a membership condition.
+        if axis == "cấp bậc" and len({r.band for r in matches}) == 1:
+            continue
+        if not any(len(values) > 1 for values in groups.values()):
+            missing.remove(axis)
+    if not missing:
+        return None
+    return "Bạn cho biết " + " và ".join(missing) + " để tra định mức được không?"
 
 
 @dataclass(frozen=True)
