@@ -402,7 +402,8 @@ async def choose(s: Settings, question: str, choices: list[Passage]) -> Semantic
         "Phân biệt hiệu lực mệnh đề với phiên bản tài liệu. Giả định, ví dụ, quy định hết hiệu lực không cấp quyền hiện hành. "
         "quote trích nguyên văn ngắn chứa bằng chứng. Dùng value, unit, period không dấu chữ thường "
         "(8, gio, ngay hoặc 08:00–16:00, clock hoặc thu hai–thu sau, weekday). "
-        "Không tính toán. Trường đo lường không có để chuỗi rỗng."
+        "Không tính toán. Với yêu cầu tính tổng, chỉ đề xuất định mức gốc, không lấy số lượng của người hỏi làm định mức. "
+        "Trường đo lường không có để chuỗi rỗng."
     )
     instructions += (
         " requests liệt kê từng ý hỏi về lịch theo thứ tự, subject trích hoạt động trong câu hỏi, "

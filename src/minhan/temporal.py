@@ -62,6 +62,9 @@ def _axis(q: str) -> tuple[str, Quantity | None]:
     if len(counts) != 1:
         return q, None
     hit = counts[0]
+    # Never consume a suffix of a compound cardinal, e.g. "thirty one".
+    if re.search(rf"\b(?:{CARDINAL}|tram|nghin|ngan|le|linh|muoi) $", q[: hit.start()]):
+        return q, None
     operand = quantity(hit[0])
     prefix = re.sub(r"\b(?:trong|cho) $", "", q[: hit.start()])
     return prefix + "moi " + hit[2] + q[hit.end() :], operand
@@ -229,13 +232,19 @@ def prove_schedule(req: Schedule, q: str, text: str, heading: str = "") -> Fact 
     q, operand = _axis(q)
     # The lookup witness proves one period. Never return it as a derived
     # total for an unresolved or fractional span.
-    if (
-        operand != req.operand
-        or req.operation != Operation.LOOKUP
-        or re.search(
-            r"\b(?:ruoi|nua|le|khoang|hon|gan|den|toi) moi (?:ngay|tuan|thang)\b|\b(?:ruoi|nua)\b",
-            q,
-        )
+    if _COUNTED.search(q):
+        return None
+    if req.operation == Operation.MULTIPLY:
+        if (
+            req.kind not in (Kind.DURATION, Kind.FREQUENCY)
+            or not req.period
+            or not re.search(r"\btinh tong\b", q)
+        ):
+            return None
+        q = q.replace("tinh tong", "tong")
+    if operand != req.operand or re.search(
+        r"\b(?:ruoi|nua|le|khoang|hon|gan|den|toi) moi (?:ngay|tuan|thang)\b|\b(?:ruoi|nua)\b",
+        q,
     ):
         return None
     body = folded(heading + " " + text)
@@ -308,6 +317,14 @@ def prove_schedule(req: Schedule, q: str, text: str, heading: str = "") -> Fact 
     if len(matched) != 1:
         return None
     proof = matched[0]
+    if req.operation == Operation.MULTIPLY and (
+        not proof.value.isdecimal()
+        or len(proof.value) > 9
+        or proof.comparator != "exact"
+        or proof.period != req.period
+        or proof.unit not in ("gio", "phut", "lan")
+    ):
+        return None
     if proof.negative:
         return None
     if proof.kind != Kind.CLOCK and req.unit and proof.unit != req.unit:

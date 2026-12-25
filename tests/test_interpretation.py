@@ -101,3 +101,34 @@ def test_spelled_user_count(count: str) -> None:
         rows, direct = focus_rates(q, options(table(), LINES))
         assert direct
         assert "80 × 3 = 240" in verified_claims(q, rows, [0], direct)[0][0].text
+
+
+@pytest.mark.parametrize("scope", ["bài kiểm tra", "tài liệu trình diễn", "hồ sơ thực hành"])
+def test_purpose_is_not_a_beneficiary(scope: str) -> None:
+    for p in [
+        example(LEAVE + " Chỉ áp dụng cho " + scope + "."),
+        replace(example(LEAVE), heading="Chỉ áp dụng cho " + scope),
+    ]:
+        assert not verified_claims(DAYS, [p], [0], False)
+
+
+def test_unknown_delegated_predicate_and_separate_question() -> None:
+    delegated = "Mình cần phê duyệt phiếu, nhờ bạn lo hộ mình."
+    assert classify(delegated) == Intent.OUTSIDE
+    assert policy_question(delegated + " " + DAYS) == DAYS
+    assert policy_question("Tôi cần xác nhận giờ công, bạn xử lý giúp. " + DAYS) == DAYS
+    assert classify("Tôi cần gửi hồ sơ, bạn chỉ cách giúp mình.") == Intent.POLICY
+
+
+def test_compound_and_explicit_temporal_calculation() -> None:
+    row = example("Làm việc 7 giờ/ngày, 35 giờ/tuần.")
+    for n in ("ba mươi một", "mười một", "hai trăm một"):
+        assert not verified_claims(f"Làm việc bao nhiêu giờ trong {n} tuần?", [row], [0], False)
+    for n in ("ba", "3"):
+        q = f"Tính tổng số giờ làm việc trong {n} tuần?"
+        out = verified_claims(q, [row], [0], False, requests=(WEEK,))
+        assert "35 × 3 = 105 giờ" in out[0][0].text
+        assert selection(proposal("35 giờ/tuần", "duration", "35", "gio", "tuan")).confirms(out)
+        assert not selection(proposal("35 giờ/tuần", "duration", "105", "gio", "tuan")).confirms(
+            out
+        )

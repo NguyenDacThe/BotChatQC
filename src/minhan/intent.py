@@ -127,7 +127,23 @@ def _request(value: str, antecedent: str = "") -> Request | None:
     value = re.sub(r"^xin (?=huong dan|giai thich|cho biet|chi cach|cho toi biet)", "", value)
     verb = _VERB.search(value)
     if not verb:
-        return None
+        # An explicit assistant/beneficiary pair can frame an unfamiliar
+        # delegated verb. An inquiry still takes precedence over that frame.
+        agent_match = _AGENT.search(value)
+        beneficiary = _RECIPIENT.search(value)
+        if not (antecedent and agent_match and beneficiary):
+            return None
+        predicate = value[agent_match.end() : beneficiary.start()].strip()
+        if not predicate or any(p.search(value) for p in (_INQUIRY, _GUIDE, _EXPLAIN, _QUESTION)):
+            return None
+        return Request(
+            SpeechAct.EXECUTE,
+            "assistant",
+            predicate,
+            antecedent,
+            beneficiary[1],
+            antecedent == "quyen",
+        )
     obj = _OBJECT.search(value, verb.start())
     before, after = value[: verb.start()], value[verb.end() :]
     agent = _AGENT.search(before)
@@ -377,7 +393,14 @@ def _asks(text: str) -> bool:
 
 def policy_question(text: str) -> str:
     """Project a mixed request onto complete policy questions only."""
-    parts = [part.strip() for part in _BOUNDARY.split(text) if folded(part)]
+    # Keep a premise and its imperative together across weak punctuation.
+    # A complete question in a separate sentence can survive that whole frame.
+    sentences = [p.strip() for p in re.split(r"(?<=[.!?;])\s+", text) if folded(p)]
+    parts = (
+        sentences
+        if len(sentences) > 1 and any(_delegation(p) and not _asks(p) for p in sentences)
+        else [part.strip() for part in _BOUNDARY.split(text) if folded(part)]
+    )
     if not 1 < len(parts) <= 8:
         return text
     keep = []

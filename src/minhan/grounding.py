@@ -10,6 +10,7 @@ from minhan.calculation import compose
 from minhan.chat import explicit_sources
 from minhan.facts import Claim, Kind, clauses, extract, fact, pending
 from minhan.intent import folded, unsafe_content
+from minhan.quantity import Operation
 from minhan.tables import (
     daily_amount,
     rate_answer,
@@ -304,6 +305,14 @@ def _claims(
                 and not pending(_normalize(rule.text))
             ):
                 full = " ".join(filter(None, (p.heading, rule.text)))
+                if request and request.operand and request.operation == Operation.MULTIPLY:
+                    unit_label = {"gio": "giờ", "phut": "phút", "lan": "lần"}[proof.unit]
+                    period_label = {"ngay": "ngày", "tuan": "tuần", "thang": "tháng"}[proof.period]
+                    count = request.operand.count
+                    full += (
+                        f" Theo số lượng bạn cung cấp ({count} {period_label}), "
+                        f"{proof.value} × {count} = {int(proof.value) * count} {unit_label}."
+                    )
                 candidates.append(
                     Claim(
                         m.logical_id,
@@ -320,6 +329,10 @@ def _claims(
             candidates.extend(c for span in clauses(rule.text) if (c := _claim(unit, span, q)))
         for c in candidates:
             grant = c.evidence.kind in (Kind.LEAVE, Kind.BENEFIT, Kind.FEE, Kind.LIMIT)
+            if p.heading and not Rule(p.heading, rule.status).supports(
+                p.heading, grant=grant, day=day
+            ):
+                continue
             if not rule.supports(c.predicate_span, grant=grant, day=day):
                 continue
             conditional = bool(
@@ -562,7 +575,10 @@ def verified_claims(
     # derive a missing denominator or to perform arbitrary arithmetic.
     if (
         _CALC.search(folded(question))
-        and not ("tong cong" in folded(question) and schedule(_normalize(question)))
+        and not (
+            re.search(r"\b(?:tong cong|tinh tong)\b", folded(question))
+            and schedule(_normalize(question))
+        )
     ) or re.search(r"\d\s*[+*/×-]\s*\d", question):
         return {}
     if re.search(r"(?:[-+−]\s*\d|\d[.,/]\d)", question) and schedule(_normalize(question)):

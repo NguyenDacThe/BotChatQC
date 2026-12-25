@@ -129,7 +129,7 @@ _META_SUBJECT = re.compile(
 _SCOPE = re.compile(
     r"^(?:(?:chi|van|dang|tiep tuc|duoc|da|hien) )*"
     r"(?:(?:ap dung|danh) (?:cho|khi|neu|doi voi|tu|den)|co hieu luc|co gia tri thi hanh|"
-    r"la (?:quy dinh|chinh sach) hien hanh|hieu luc|bat buoc)\b"
+    r"la (?:quy dinh|chinh sach) hien hanh|la (?:dieu khoan|quy dinh) co hieu luc|hieu luc|bat buoc)\b"
 )
 _NOT_WITHDRAWN = re.compile(
     r"^(?:quy dinh )?(?:chua|khong) (?:he |tung |bi )*(?:huy bo|bai bo|thu hoi|dinh chi|het hieu luc)$"
@@ -138,6 +138,16 @@ _CONDITION = re.compile(
     r"^(?:dieu kien|doi tuong|doi voi|neu|khi|voi dieu kien|phai|can|yeu cau|mien la|"
     r"bao truoc|ngoai le|ngoai tru|tru khi|rieng|khong ap dung cho|nhom nay khong duoc|"
     r"phai nop|gioi han|nhan vien phai|hien nay|theo quy dinh)\b"
+)
+
+
+# An entitlement can be limited to people, employment categories or
+# departments. A restriction to a purpose is not a beneficiary.
+_AUDIENCE = re.compile(r"\b(?:ap dung|danh) (?:cho|doi voi) (?=(?P<target>.+))")
+_BENEFICIARY = re.compile(
+    r"^(?:(?:moi|cac|toan bo|tat ca|nhom) )*"
+    r"(?:nhan vien|nguoi lao dong|nguoi tham gia|hoc vien|can bo|quan ly|truong phong|"
+    r"giam doc|cong tac vien|thuc tap sinh|bo phan|phong|doi tuong|lao dong|[a-z]\d+)\b"
 )
 
 
@@ -208,6 +218,10 @@ class Rule:
             return False
         if self.status != Status.CURRENT:
             return True  # caller must explicitly request that status
+        if grant:
+            for audience in _AUDIENCE.finditer(folded(self.text)):
+                if not _BENEFICIARY.match(audience["target"]):
+                    return False
         for clause in _BREAK.split(self.text):
             words = folded(clause)
             if not _governs(words):
