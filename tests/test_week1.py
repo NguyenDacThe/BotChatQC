@@ -5,7 +5,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from hashlib import sha256
 from pathlib import Path
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import httpx
 import pytest
@@ -13,7 +13,7 @@ from pydantic import SecretStr
 from sqlalchemy import select, text, update
 
 from minhan.config import IsolatedSettings
-from minhan.db import acl, engine_for, ingestion_jobs, request_trace, versions
+from minhan.db import acl, citation_sources, engine_for, ingestion_jobs, request_trace, versions
 from minhan.domain import NEUTRAL_REFUSAL, Evidence, ServiceError, build_scope
 from minhan.kb import PROFILE, acl_hash, check_anchors, digest, job_key
 from minhan.live import Runtime, options
@@ -198,10 +198,29 @@ async def test_publish_chat_revoke_withdraw(
         effective_from=AS_OF - timedelta(days=30),
         effective_to=AS_OF - timedelta(days=1),
     )
-    corpus = ValidatedCorpus((cur, old, other), digest("test"))
+    locked = replace(
+        other,
+        doc_id="TL-999",
+        version="0.1",
+        bucket="G-LOCK",
+        status="LOCKED_DRAFT",
+        effective_from=None,
+        allowed=frozenset(),
+        source=cur.source.with_name("locked.pdf"),
+    )
+    corpus = ValidatedCorpus((cur, old, other, locked), digest("test"))
     await migrate(engine, "head")
     try:
-        await seed(engine, corpus, AS_OF, (("tester", "P-01", PASSWORD),))
+        await seed(
+            engine,
+            corpus,
+            AS_OF,
+            (
+                ("tester", "P-01", PASSWORD),
+                ("sibling", "P-01", PASSWORD),
+                ("guest", "P-08", PASSWORD),
+            ),
+        )
         files = []
         lines = ["Điều 1. Thời hạn", "Cần đủ 2 ngày làm việc.", "Điều 2. Hồ sơ", "Cần có hóa đơn."]
         content = " ".join(lines)
@@ -286,6 +305,8 @@ async def test_publish_chat_revoke_withdraw(
         chunk_id = "test"
         async with engine.begin() as conn:
             for i, d in enumerate(corpus.documents):
+                if d.bucket == "G-LOCK":
+                    continue
                 v = await conn.scalar(
                     select(versions.c.version_id).where(
                         versions.c.logical_id == d.doc_id, versions.c.version_label == d.version
@@ -537,6 +558,18 @@ async def test_publish_chat_revoke_withdraw(
                 )
             ).json()
             other_headers = {"Authorization": "Bearer " + other_login["access_token"]}
+
+            async def headers_for(name: str) -> dict[str, str]:
+                result = await c.post(
+                    "/api/v1/auth/login", json={"username": name, "password": PASSWORD}
+                )
+                assert result.status_code == 200
+                return {"Authorization": "Bearer " + result.json()["access_token"]}
+
+            sibling = await headers_for("sibling")
+            guest = await headers_for("guest")
+            assert (await c.get(path, headers=sibling)).status_code == 200
+            assert (await c.get(path, headers=guest)).status_code == 404
             for q, v in [("Mấy ngày?", "2.0"), ("Bản cũ thì sao?", "1.0")]:
                 r = await c.post("/api/v1/chat", json=body | dict(question=q))
                 assert r.status_code == 200, r.text
@@ -552,6 +585,47 @@ async def test_publish_chat_revoke_withdraw(
                 )
                 assert download.content == (old_path if v == "1.0" else source_path).read_bytes()
                 assert (await c.get(path, params=lookup, headers=other_headers)).status_code == 404
+                for headers in (sibling, guest):
+                    assert (await c.get(path, params=lookup, headers=headers)).status_code == 404
+                assert (
+                    await c.get(path, params=[*lookup.items(), *lookup.items()])
+                ).status_code == 404
+                for params in (None, lookup):
+                    errors = []
+                    for name in ("TL-999", "TL-998", "..%5CTL-001", "%252e%252e%252fTL-001"):
+                        denied_file = await c.get(path.replace("TL-001", name), params=params)
+                        assert (
+                            denied_file.status_code == 404
+                            and denied_file.headers["cache-control"] == "no-store"
+                        )
+                        errors.append(
+                            {
+                                k: value
+                                for k, value in denied_file.json().items()
+                                if k != "request_id"
+                            }
+                        )
+                    assert all(e == errors[0] for e in errors)
+                key = citation_sources.c.citation_id == UUID(lookup["citation_id"])
+                async with engine.connect() as conn:
+                    original_binding = (
+                        await conn.execute(select(citation_sources).where(key))
+                    ).one()
+                assert original_binding.reference_date == AS_OF + timedelta(days=2)
+                assert original_binding.chunk_id == "test" and original_binding.witness
+                for field, corrupt in (
+                    ("locator", "wrong"),
+                    ("witness", "0" * 64),
+                    ("chunk_id", None),
+                    ("reference_date", None),
+                    ("reference_date", AS_OF),
+                ):
+                    stmt = update(citation_sources).where(key)
+                    async with engine.begin() as conn:
+                        await conn.execute(stmt.values({field: corrupt}))
+                    assert (await c.get(path, params=lookup)).status_code == 404
+                    async with engine.begin() as conn:
+                        await conn.execute(stmt.values({field: getattr(original_binding, field)}))
                 for change in (
                     dict(request_id=str(uuid4())),
                     dict(citation_id=str(uuid4())),
@@ -612,6 +686,94 @@ async def test_publish_chat_revoke_withdraw(
                 assert (await c.get(path, params=ref)).content == (
                     old_path if version == "1.0" else source_path
                 ).read_bytes()
+            # Stop *after* checksum verification, before bytes can be published.
+            # Execute concurrent DB changes on another transaction, never with sleeps.
+            from threading import Event
+
+            from minhan.db import sessions
+            from minhan.kb import source as read_source
+            from minhan.manifest import ValidatedDocument
+            from minhan.security import hash_token
+
+            async def interrupted_download(kind: str) -> None:
+                reached = asyncio.Event()
+                release_read = Event()
+                loop = asyncio.get_running_loop()
+                async_headers = await headers_for("sibling")
+
+                def blocked(root: Path, d: ValidatedDocument) -> bytes:
+                    payload = read_source(root, d)
+                    loop.call_soon_threadsafe(reached.set)
+                    assert release_read.wait(10)
+                    return payload
+
+                with monkeypatch.context() as patch:
+                    patch.setattr("minhan.main.source", blocked)
+                    task = asyncio.create_task(
+                        c.get(path, params=ref)
+                        if kind == "binding"
+                        else c.get(path, headers=async_headers)
+                    )
+                    try:
+                        await asyncio.wait_for(reached.wait(), 10)
+                        if kind == "logout":
+                            assert (
+                                await c.post("/api/v1/auth/logout", headers=async_headers)
+                            ).status_code == 204
+                        elif kind == "expire":
+                            async with engine.begin() as conn:
+                                await conn.execute(
+                                    update(sessions)
+                                    .where(
+                                        sessions.c.token_hash
+                                        == hash_token(async_headers["Authorization"].split()[1])
+                                    )
+                                    .values(expires_at=datetime.now(UTC) - timedelta(seconds=1))
+                                )
+                        elif kind == "binding":
+                            async with engine.begin() as conn:
+                                await conn.execute(
+                                    update(request_trace)
+                                    .where(request_trace.c.request_id == UUID(ref["request_id"]))
+                                    .values(outcome="unavailable")
+                                )
+                        else:
+                            async with engine.begin() as conn:
+                                await conn.execute(
+                                    update(acl)
+                                    .where(acl.c.logical_id == cur.doc_id)
+                                    .values(allowed=False)
+                                )
+                    finally:
+                        release_read.set()
+                    denied_source = await task
+                    assert denied_source.status_code in {401, 404, 503}, kind
+                    if kind == "binding":
+                        assert denied_source.status_code == 404
+                    assert (
+                        b"approved" not in denied_source.content
+                        and "Content-Disposition" not in denied_source.headers
+                    )
+                if kind == "acl":
+                    async with engine.begin() as conn:
+                        await conn.execute(
+                            update(acl)
+                            .where(
+                                acl.c.logical_id == cur.doc_id, acl.c.persona_id.in_(cur.allowed)
+                            )
+                            .values(allowed=True)
+                        )
+                if kind == "binding":
+                    async with engine.begin() as conn:
+                        await conn.execute(
+                            update(request_trace)
+                            .where(request_trace.c.request_id == UUID(ref["request_id"]))
+                            .values(outcome="ok")
+                        )
+                assert (await c.get(path, params=ref)).status_code == 200
+
+            for change_kind in ("logout", "expire", "acl", "binding"):
+                await interrupted_download(change_kind)
             before = len(reservations)
             outside = await c.post("/api/v1/chat", json=body | dict(as_of_date="2001-01-01"))
             assert outside.json()["status"] == "refused" and not outside.json()["citations"]
@@ -619,6 +781,8 @@ async def test_publish_chat_revoke_withdraw(
             assert (await c.post("/api/v1/auth/logout", headers=other_headers)).status_code == 204
             assert (await c.get(path, headers=other_headers)).status_code == 401
             assert (await c.get(path.replace("TL-001", "%2e%2e%2fTL-001"))).status_code == 404
+            source_path.unlink()
+            assert (await c.get(path)).status_code == 503
             source_path.write_bytes(b"altered")
             assert (await c.get(path)).status_code == 503
             source_path.write_bytes(b"approved current source")
@@ -627,6 +791,12 @@ async def test_publish_chat_revoke_withdraw(
                 before = len(requests)
                 r = await c.post("/api/v1/chat", json=body)
                 assert len(requests) == before + 1 and requests[-1].endswith("/retrieval")
+                if injected == "revoke":
+                    denied_download = await c.get(path, params=ref)
+                    assert (
+                        denied_download.status_code == 503
+                        and b"approved" not in denied_download.content
+                    )
                 assert (
                     r.status_code == 503
                     and "private canary" not in r.text

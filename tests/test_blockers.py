@@ -25,7 +25,7 @@ from scripts.ingest import filename, stage
 from scripts.ocr_law import checkpoint
 from scripts.seed_personas import seed
 from scripts.stage_law import stage as stage_law
-from tests.helpers import AS_OF, USER, record
+from tests.helpers import AS_OF, PASSWORD, USER, record
 from tests.semantic_fixtures import proposal, replay_policy, selection
 from tests.test_postgres import fixture_corpus, migrate
 
@@ -193,7 +193,7 @@ async def test_provision_rollback(test_database_dsn: str, monkeypatch: pytest.Mo
     assert not eligible(law, review, AS_OF + timedelta(days=1))
     await migrate(engine, "head")
     try:
-        await seed(engine, corpus, AS_OF)
+        await seed(engine, corpus, AS_OF, (("lawuser", "P-01", PASSWORD),))
         files = []
         async with engine.begin() as conn:
             for i, d in enumerate(corpus.documents):
@@ -293,6 +293,55 @@ async def test_provision_rollback(test_database_dsn: str, monkeypatch: pytest.Mo
         runtime = Runtime(s, corpus, full)
         repo = PostgresRepository(engine, AS_OF)
         assert await runtime.verified(repo)
+        from minhan.main import create_app
+
+        async def lookup(question: str, scope: AuthorizedScope) -> tuple[Evidence, ...]:
+            (m,) = [m for m in scope.mappings if m.provision_key == review.key]
+            return (Evidence(m, "part", excerpt),)
+
+        with monkeypatch.context() as mocks:
+            mocks.setattr(Runtime, "load", classmethod(lambda cls, s: runtime))
+            mocks.setattr("minhan.main.vietnam_today", lambda: AS_OF)
+            mocks.setattr("minhan.live.reserve", lambda s: None)
+            mocks.setattr("minhan.live.propose_plan", replay_policy)
+            mocks.setattr(
+                "minhan.live.choose", AsyncMock(return_value=selection(proposal(excerpt)))
+            )
+            mocks.setattr("minhan.live.RAGFlowGateway.retrieve", AsyncMock(side_effect=lookup))
+            app = create_app(s)
+            async with (
+                app.router.lifespan_context(app),
+                httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=app), base_url="http://test"
+                ) as c,
+            ):
+                login = await c.post(
+                    "/api/v1/auth/login", json={"username": "lawuser", "password": PASSWORD}
+                )
+                assert login.status_code == 200
+                c.headers["Authorization"] = "Bearer " + login.json()["access_token"]
+                path = f"/api/v1/documents/{law.doc_id}/source"
+                assert (await c.get(path)).status_code == 404
+                response = await c.post(
+                    "/api/v1/chat",
+                    json=dict(
+                        question="Điều khoản?",
+                        persona="P-01",
+                        session_id=login.json()["session_id"],
+                    ),
+                )
+                assert response.status_code == 200, response.text
+                answer = response.json()
+                (citation,) = answer["citations"]
+                assert citation["locator"] == review.locator
+                params = dict(request_id=answer["request_id"], citation_id=citation["citation_id"])
+                source = await c.get(path, params=params)
+                assert source.status_code == 200 and source.content == excerpt.encode()
+                assert source.headers["content-type"].startswith("text/plain")
+                assert (
+                    await c.get(path, params=params | dict(citation_id=str(uuid4())))
+                ).status_code == 404
+
         normal_map = replace(
             table().mapping,
             logical_id=normal.doc_id,

@@ -3,9 +3,18 @@
 import re
 from dataclasses import replace
 from datetime import date
+from itertools import combinations
 from typing import TYPE_CHECKING
 
-from minhan.applicability import EffectiveInterval, Rule, Status, requested_status, rules, status
+from minhan.applicability import (
+    EffectiveInterval,
+    Rule,
+    Status,
+    has_condition,
+    requested_status,
+    rules,
+    status,
+)
 from minhan.calculation import compose
 from minhan.chat import explicit_sources
 from minhan.facts import Claim, Kind, clauses, extract, fact, pending
@@ -25,7 +34,7 @@ from minhan.temporal import Schedule, deadline, period_modifier, prove_schedule,
 
 if TYPE_CHECKING:
     from minhan.domain import AuthorizedScope
-    from minhan.live import Passage
+    from minhan.evidence import EvidencePack, Passage
     from minhan.semantic import RequestedMeasure, SemanticQuery
 
 
@@ -317,12 +326,7 @@ def _claims(
             interval = EffectiveInterval.parse(p.heading).intersect(rule.effective)
             if rule.status == Status.CURRENT and not interval.covers(day):
                 continue
-            conditional = interval != EffectiveInterval() or bool(
-                re.search(
-                    r"\b(?:neu|chi ap dung|dieu kien|tru khi|ngoai le|phai co|ap dung cho|voi dieu kien|mien la)\b",
-                    folded(c.text),
-                )
-            )
+            conditional = interval != EffectiveInterval() or has_condition(c.text)
             accepted.append(
                 replace(
                     c,
@@ -670,46 +674,91 @@ def verified_claims(
 
 
 def independent_claims(
-    questions: tuple[str, ...],
+    pack: "EvidencePack",
     choices: list["Passage"],
     proposal: "SemanticQuery",
-    scope: "AuthorizedScope",
     reviewed: frozenset["Passage"],
+    links: dict[int, set[tuple[int, Claim]]],
+    aligned: list["Passage"],
 ) -> tuple[dict[int, list[Claim]], int]:
-    """A missing independent answer cannot grant another passage authority."""
-    if not questions or list(map(folded, proposal.parts)) != list(map(folded, questions)):
-        return {}, len(questions)
+    """Verify each complete request against the full conflict set.
+
+    The selector can name at most three refs. Check their nonempty subsets
+    jointly (at most seven), never combine isolated successes for a join.
+    Deterministic arithmetic uses the original pinned inputs, independent
+    of which passages the selector picked for prose.
+    """
+    groups = pack.groups
+    if (
+        tuple(proposal.parts) != tuple(g.part.span for g in groups)
+        or proposal.ambiguous
+        or len(proposal.indices) > 3
+        or any(i >= len(choices) for i in proposal.indices)
+    ):
+        return {}, len(groups)
+    context = choices + [p for p in aligned if p not in choices]
     result: dict[int, list[Claim]] = {}
-    absent = 0
     hints = list(proposal.requests)
-    for question in questions:
+    visible = {m.logical_id for m in pack.scope.mappings}
+    for j, group in enumerate(groups):
+        question = group.part.span
         hint: tuple[RequestedMeasure, ...] = ()
         if hints and hints[0].anchored(_normalize(question)):
             hint = (hints.pop(0),)
-        matched = False
-        for i in proposal.indices:
-            if i >= len(choices):
-                return {}, len(questions)
-            # Validate against all aligned choices (including conflicts),
-            # with only this individually proposed reference eligible.
-            proof = verified_claims(
+        candidates = [i for i in proposal.indices if group.accepts(choices[i])]
+        if group.required:
+            selected = [i for i, p in enumerate(choices) if p.reference in group.required]
+            if not group.complete([choices[i] for i in selected]):
+                continue
+            # Derived rows for sibling lookups may project the same
+            # physical cells. Rebind only the exact, pre-pruning join.
+            inputs = [choices[i] for i in selected]
+            plan = compose(question, inputs)
+            if not plan or plan.formula != group.formula or not group.part.binds(plan):
+                continue
+            local_proof = verified_claims(
                 question,
-                choices,
-                [i],
-                bool(choices[i].rates),
+                inputs,
+                list(range(len(inputs))),
+                True,
                 reviewed=reviewed,
-                scope=scope,
-                requests=hint,
+                scope=pack.scope,
             )
-            for claim in proof.get(i, []):
-                if sum(x.ref == i and x.agrees(claim) for x in proposal.claims) == 1:
-                    group = result.setdefault(i, [])
-                    if claim not in group:
-                        group.append(claim)
-                    matched = True
-        if not matched:
-            absent += 1
-    return ({}, len(questions)) if hints else (result, absent)
+            batches = [selected]
+        else:
+            batches = [
+                list(batch)
+                for size in range(1, len(candidates) + 1)
+                for batch in combinations(candidates, size)
+            ]
+        for batch in batches:
+            direct = bool(group.required or len(batch) == 1 and choices[batch[0]].rates)
+            proof = (
+                {selected[i]: cs for i, cs in local_proof.items()}
+                if group.required
+                else verified_claims(
+                    question,
+                    context,
+                    batch,
+                    direct,
+                    reviewed=reviewed,
+                    scope=pack.scope,
+                    requests=hint,
+                )
+            )
+            pairs = [(i, c) for i, cs in proof.items() for c in cs]
+            if not group.supports([(choices[i], c) for i, c in pairs], visible):
+                continue
+            if not group.required and any(
+                sum(x.ref == i and x.agrees(c) for x in proposal.claims) != 1 for i, c in pairs
+            ):
+                continue
+            links[j] = set(pairs)
+            for i, c in pairs:
+                if c not in result.setdefault(i, []):
+                    result[i].append(c)
+            break
+    return ({}, len(groups)) if hints else (result, len(groups) - len(links))
 
 
 def verified_selection(

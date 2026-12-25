@@ -138,6 +138,28 @@ class QueryPart:
     missing: str = ""
     intent: Intent = Intent.POLICY
 
+    def binds(self, calculation: Calculation) -> bool:
+        supplied = [
+            (o.quantity.count, o.quantity.unit) for o in calculation.operands if o.user_supplied
+        ]
+        requested_amounts = [
+            (q.count, q.unit) for q in self.quantities if q.unit in {"ngay", "dem"}
+        ]
+        return supplied == requested_amounts
+
+    @property
+    def unresolved_reference(self) -> bool:
+        # A deictic noun phrase can lack a referent independently of any
+        # table. A proposed slot alone never establishes that ambiguity.
+        words = folded(self.span).split()
+        if not self.missing:
+            return False
+        subjects = ("khoan", "muc", "viec", "dieu", "quy dinh", "chinh sach", "thu tuc")
+        return any(
+            " ".join(words[:i]) in subjects and word in {"ay", "do", "nay"}
+            for i, word in enumerate(words[:3])
+        )
+
     @classmethod
     def parse(cls, span: str) -> "QueryPart":
         frames = requests(span)
@@ -262,18 +284,20 @@ class QueryPlan:
 
     @property
     def independent(self) -> tuple[str, ...]:
-        return tuple(part.span for part in self.parts) if len(self.parts) > 1 else ()
+        # A shared premise or unresolved reference cannot become a partial answer
+        # just because the planner emitted several spans. Allow a dependent
+        # calculation as one *complete* independent question.
+        if len(self.parts) < 2 or any(p.unresolved_reference for p in self.parts):
+            return ()
+        spans = tuple(part.span for part in self.parts)
+        if any(p.dependent for p in self.parts) and independent_questions(self.question) != spans:
+            return ()
+        return spans
 
     def binds(self, calculation: Calculation) -> bool:
         if self.independent or self.intent != Intent.POLICY:
             return False
-        supplied = [
-            (o.quantity.count, o.quantity.unit) for o in calculation.operands if o.user_supplied
-        ]
-        requested_amounts = [
-            (q.count, q.unit) for q in self.parts[0].quantities if q.unit in {"ngay", "dem"}
-        ]
-        return supplied == requested_amounts
+        return self.parts[0].binds(calculation)
 
     def permits(self, proposal: SemanticQuery) -> bool:
         # A proposal may abstain. It cannot add an intent, detach a

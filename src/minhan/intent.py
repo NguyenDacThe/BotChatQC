@@ -483,13 +483,30 @@ def policy_question(text: str) -> str:
     return projected if _classify(projected) in (Intent.POLICY, Intent.PENDING) else text
 
 
+def _nominal_question(span: str) -> bool:
+    return (
+        span.endswith("?")
+        and len(folded(span).split()) >= 3
+        and classify(span) in (Intent.POLICY, Intent.PENDING)
+    )
+
+
 def independent_questions(text: str) -> tuple[str, ...]:
     # A total confined to a complete question does not consume the
     # following question. References/conditions across the boundary still do.
     if _DEPENDENT.search(folded(text)):
         separate = tuple(p.strip() for p in re.split(r"(?<=[?;])\s*", text) if folded(p))
+        if len(separate) == 1:
+            # A new explicit speech act can end a sum. Bare conjuncts,
+            # quantities and references still belong to the same request.
+            ends = [m for m in _BOUNDARY.finditer(text) if _EXPLAIN.match(folded(text[m.end() :]))]
+            if len(ends) == 1:
+                cut = ends[0]
+                head, tail = text[: cut.start()].strip(), text[cut.end() :].strip()
+                if "tong" in folded(head).split() and _asks(head) and _asks(tail):
+                    separate = (head, tail)
         if 2 <= len(separate) <= 8 and all(
-            _asks(p)
+            (_asks(p) or _nominal_question(p))
             and not _DEPENDENT.search(re.sub(r"\btong\b", "", folded(p)))
             and (
                 i == 0 or not re.search(r"\b(?:do|nay|tren|tu day|con lai|tu ket qua)\b", folded(p))
@@ -498,6 +515,11 @@ def independent_questions(text: str) -> tuple[str, ...]:
         ):
             return separate
         return ()
+    # A standalone nominal lookup can end in '?' without a question word.
+    # Keep the entire sentence, including commas and any local qualifiers.
+    sentences = _sentences(text)
+    if 2 <= len(sentences) <= 8 and all(_nominal_question(s) for s in sentences):
+        return tuple(sentences)
     parts = tuple(p.strip() for p in _BOUNDARY.split(text) if folded(p))
     if not 2 <= len(parts) <= 8 or not all(_asks(p) for p in parts):
         return ()

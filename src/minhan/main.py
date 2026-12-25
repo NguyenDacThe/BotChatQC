@@ -24,6 +24,7 @@ from starlette.exceptions import HTTPException
 from minhan.chat import (
     BOT_VERSION,
     ChatReply,
+    CitationOrigin,
     FixturePipeline,
     explicit_sources,
     restrict_sources,
@@ -405,23 +406,28 @@ def create_app(
         if request_id or citation_id:
             if not request_id or not citation_id:
                 raise missing
+            lookup = (
+                select(citation_sources)
+                .join(request_trace)
+                .where(
+                    citation_sources.c.citation_id == citation_id,
+                    citation_sources.c.request_id == request_id,
+                    citation_sources.c.token_hash == access.token_hash,
+                    citation_sources.c.release_pin == sources.release.fingerprint,
+                    request_trace.c.user_id == access.principal.user_id,
+                    request_trace.c.outcome == "ok",
+                )
+            )
             async with repo.transaction() as conn:
-                binding = (
-                    await conn.execute(
-                        select(citation_sources)
-                        .join(request_trace)
-                        .where(
-                            citation_sources.c.citation_id == citation_id,
-                            citation_sources.c.request_id == request_id,
-                            citation_sources.c.token_hash == access.token_hash,
-                            citation_sources.c.release_pin == sources.release.fingerprint,
-                            request_trace.c.user_id == access.principal.user_id,
-                            request_trace.c.outcome == "ok",
-                        )
-                    )
-                ).one_or_none()
-            if not binding:
+                binding = (await conn.execute(lookup)).one_or_none()
+            if (
+                not binding
+                or not binding.reference_date
+                or not binding.chunk_id
+                or not binding.witness
+            ):
                 raise missing
+            repo = repo.for_day(binding.reference_date)
         old = bool(binding and binding.historical)
         scope = await sources.scope(repo, access.token_hash, access.principal, old)
         if not scope:
@@ -433,7 +439,27 @@ def create_app(
         ]
         if not permitted:
             raise missing
-        doc = select_versions(sources.corpus, repo.as_of, old, sources.release).get(doc_id)
+        if binding:
+            pins = [
+                f.chunks[binding.chunk_id]
+                for f in sources.release.files
+                if f.document_id in {m.document_id for m in permitted}
+                and f.version_id == binding.version_id
+                and binding.chunk_id in f.chunks
+            ]
+            if len(pins) != 1:
+                raise missing
+            origin = CitationOrigin(
+                repo.reference_date, old, binding.chunk_id, pins[0], binding.witness
+            )
+            if (
+                origin.identifier(
+                    binding.request_id, binding.release_pin, binding.version_id, binding.locator
+                )
+                != citation_id
+            ):
+                raise missing
+        doc = select_versions(sources.corpus, repo.reference_date, old, sources.release).get(doc_id)
         if not doc or access.principal.persona_id not in doc.allowed:
             raise missing
         if doc.kind == "PUBLIC_LAW":
@@ -460,6 +486,11 @@ def create_app(
                 media_type="application/octet-stream",
                 headers={"Content-Disposition": "attachment", "X-Content-Type-Options": "nosniff"},
             )
+        if binding is not None:
+            # The audit outcome or citation may have changed during file I/O.
+            async with repo.transaction() as conn:
+                if (await conn.execute(lookup)).one_or_none() != binding:
+                    raise missing
         if (
             scope != await sources.scope(repo, access.token_hash, access.principal, old)
             or await repo.principal(access.token_hash) != access.principal
@@ -513,28 +544,43 @@ def create_app(
                     and reply._proof
                     and isinstance(access.repo, PostgresRepository)
                 ):
-                    async with access.repo.transaction() as conn:
-                        await conn.execute(
-                            insert(citation_sources),
-                            [
-                                dict(
-                                    citation_id=c.citation_id,
-                                    request_id=reply.request_id,
-                                    token_hash=access.token_hash,
-                                    version_id=c.version_id,
-                                    locator=c.locator,
-                                    historical=reply._proof.historical
-                                    or any(
-                                        d.doc_id == c.doc_id
-                                        and d.version == c.version
-                                        and d.status == "EXPIRED"
-                                        for d in runtime.corpus.documents
-                                    ),
-                                    release_pin=reply._proof.kb,
-                                )
-                                for c in reply.citations
-                            ],
+                    bindings = []
+                    proof = reply._proof
+                    for citation in reply.citations:
+                        origin = citation._origin
+                        if (
+                            not origin
+                            or not citation.locator
+                            or origin.day != day
+                            or origin.historical != proof.historical
+                            or origin.identifier(
+                                reply.request_id, proof.kb, citation.version_id, citation.locator
+                            )
+                            != citation.citation_id
+                            or not any(
+                                f.version_id == citation.version_id
+                                and f.document_id in {m.document_id for m in proof.scope.mappings}
+                                and f.chunks.get(origin.chunk_id) == origin.chunk_hash
+                                for f in runtime.release.files
+                            )
+                        ):
+                            raise ServiceError(ErrorCode.STALE_SCOPE)
+                        bindings.append(
+                            dict(
+                                citation_id=citation.citation_id,
+                                request_id=reply.request_id,
+                                token_hash=access.token_hash,
+                                version_id=citation.version_id,
+                                locator=citation.locator,
+                                historical=origin.historical,
+                                release_pin=proof.kb,
+                                reference_date=origin.day,
+                                chunk_id=origin.chunk_id,
+                                witness=origin.witness,
+                            )
                         )
+                    async with access.repo.transaction() as conn:
+                        await conn.execute(insert(citation_sources), bindings)
                 await reauthorize(body, access, reply)
             except (Exception, asyncio.CancelledError):
                 # The audit insert precedes this final check. Do not leave a

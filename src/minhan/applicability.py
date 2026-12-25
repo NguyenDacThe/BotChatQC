@@ -8,6 +8,15 @@ from enum import StrEnum
 from minhan.intent import folded
 
 
+def has_condition(text: str) -> bool:
+    return bool(
+        re.search(
+            r"\b(?:neu|chi ap dung|dieu kien|tru khi|ngoai le|phai co|ap dung cho|voi dieu kien|mien la)\b",
+            folded(text),
+        )
+    )
+
+
 class Status(StrEnum):
     CURRENT = "current"
     HISTORICAL = "historical"
@@ -334,6 +343,11 @@ class Rule:
             if not _governs(folded(part)):
                 return False
         return self.effective.covers(day)
+
+
+def conditional_clauses(text: str) -> tuple[str, ...]:
+    """Resolve condition references within their clause, retaining all text for rendering."""
+    return tuple(part for part in _BREAK.split(text) if has_condition(part))
 
 
 def rules(heading: str, text: str) -> list[Rule]:

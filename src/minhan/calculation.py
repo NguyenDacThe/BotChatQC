@@ -4,6 +4,7 @@ import re
 from decimal import Decimal
 from typing import TYPE_CHECKING
 
+from minhan.intent import folded
 from minhan.quantity import Calculation, Operand, quantity
 from minhan.tables import Rate, daily_amount, rate_answer, simple_heading, sum_request
 
@@ -35,12 +36,17 @@ def _document_count(question: str, choices: list["Passage"]) -> Calculation | No
     )
     if not request or re.search(r"\b(?:không|chưa|trừ|hoặc|nếu|và)\b", request["name"], re.I):
         return None
+    # Approval may be stated on either side of the join. The amount
+    # still has to come from a matching, approved activity in the source.
+    name = request["name"].casefold()
+    for suffix in (" đã được duyệt", " đã được phê duyệt"):
+        name = name.removesuffix(suffix)
     matches = [
         (i, m)
         for i, p in enumerate(choices)
         if not p.rates
         and (m := _DURATION.fullmatch(p.text.strip()))
-        and m["name"].casefold() == request["name"].casefold()
+        and m["name"].casefold() == name
     ]
     if len(matches) != 1:
         return None
@@ -52,24 +58,32 @@ def _document_count(question: str, choices: list["Passage"]) -> Calculation | No
         return None
     lookup = request["rate"] + " mỗi " + source["unit"]
     rates = _rate(choices, lookup)
-    if len(rates) != 1:
+    prose = [
+        (k, a)
+        for k, p in enumerate(choices)
+        if not p.rates
+        and simple_heading(p.heading)
+        and (a := daily_amount(request["rate"] + " " + amount.span, p.text))
+    ]
+    if len(rates) + len(prose) != 1:
         return None
-    j, r = rates[0]
-    term = Operand(
-        Decimal(r.amount.replace(".", "")),
-        amount,
-        r.unit,
-        r.render(),
-        (r.band, r.zone, source["name"]),
-        j,
-        i,
-    )
-    return Calculation((term,), ((j, r.render()), (i, choices[i].text)))
+    if rates:
+        j, r = rates[0]
+        value, unit, display = r.amount.replace(".", ""), r.unit, r.render()
+        conditions: tuple[str, ...] = (r.band, r.zone, source["name"])
+    else:
+        j, a = prose[0]
+        if a.period != folded(source["unit"]) or a.unit != "VND/người":
+            return None
+        value, unit, display = a.operand, a.unit, choices[j].text
+        conditions = (source["name"],)
+    term = Operand(Decimal(value), amount, unit, display, conditions, j, i)
+    return Calculation((term,), ((j, display), (i, choices[i].text)))
 
 
 def compose(question: str, choices: list["Passage"]) -> Calculation | None:
     """Join a row with a documented duration or a second unconditional daily rate."""
-    if not any(p.rates for p in choices) or not any(not p.rates for p in choices):
+    if not any(not p.rates for p in choices):
         return None
     if re.search(r"[+*/×−-]|\d[.,]\d", question):
         return None

@@ -150,6 +150,9 @@ class Turn:
         return refs
 
     def ranked(self, evidence: tuple["Evidence", ...]) -> None:
+        self.metadata["unscored_slots"] = [
+            i for i, e in enumerate(evidence[:5], 1) if e.similarity is None
+        ]
         self.metadata["ranked"] = [
             dict(
                 rank=i,
@@ -194,6 +197,7 @@ class Turn:
             self.dispatches.clear()
             for name in (
                 "ranked",
+                "unscored_slots",
                 "answer_redacted",
                 "expansion",
                 "dispatched",

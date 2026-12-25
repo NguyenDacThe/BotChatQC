@@ -242,33 +242,56 @@ def rate_answer(rate: Rate, question: str) -> str | None:
 
 def missing_rate_input(question: str, rates: set[Rate]) -> str | None:
     """Never infer a grade or region, even if retrieval gave only one row."""
-    q = question.strip(" ?.!")
+    q = folded(question)
     lookup = quantity_lookup(q)
     if lookup:
         q = lookup[0]
-    total = bool(re.search(r"\btổng\b", q, re.I))
+    total = bool(re.search(r"\btong\b", q))
     if total:
         q = _TOTAL_WORDS.sub(" ", q)
     missing = []
     if not re.search(r"\b[a-z]\d+\b", q, re.I):
         missing.append("cấp bậc")
-    if not re.search(r"\bvùng [a-z]\b", q, re.I):
+    if not re.search(r"\bvung [a-z]\b", q):
         missing.append("vùng")
     if total:
         missing.append("số ngày hoặc đêm")
     if not missing:
         return None
+    matches = []
     for rate in rates:
         probe = q
         if "cấp bậc" in missing:
             probe += " " + rate.members[0]
         if "vùng" in missing:
-            probe += " vùng " + rate.zone
-        if not re.search(r"\b(?:ngày|đêm)\b", probe, re.I):
-            probe += " mỗi " + rate.period
-        if rate.single_lookup(probe):
-            return "Bạn cho biết " + " và ".join(missing) + " để tra định mức được không?"
-    return None
+            probe += " vung " + rate.zone
+        if not re.search(r"\b(?:ngay|dem)\b", probe, re.I):
+            probe += " moi " + folded(rate.period)
+        if rate_answer(rate, probe):
+            matches.append(rate)
+    if not matches:
+        return None
+    # Compare the same measure with other axes fixed. Equal values do
+    # not prove a decision, and conflicting cells cannot be resolved by
+    # asking about a different dimension.
+    cells = {(r.item, r.period, r.unit, r.band, r.zone) for r in matches}
+    if len(cells) != len(matches):
+        return None
+    for axis in ("cấp bậc", "vùng"):
+        if axis not in missing:
+            continue
+        groups: dict[tuple[str, ...], set[str]] = {}
+        for r in matches:
+            fixed = r.zone if axis == "cấp bậc" else r.band
+            groups.setdefault((r.item, r.period, r.unit, fixed), set()).add(r.amount)
+        # A single bounded grade band still has a membership condition.
+        if axis == "cấp bậc" and len({r.band for r in matches}) == 1:
+            continue
+        if not any(len(values) > 1 for values in groups.values()):
+            missing.remove(axis)
+    if not missing:
+        return None
+    return "Bạn cho biết " + " và ".join(missing) + " để tra định mức được không?"
 
 
 @dataclass(frozen=True)

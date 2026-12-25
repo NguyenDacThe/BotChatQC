@@ -21,6 +21,7 @@ from minhan.calculation import compose
 from minhan.chat import (
     ChatReply,
     Citation,
+    CitationOrigin,
     RankedChunk,
     SearchProof,
     explicit_sources,
@@ -40,6 +41,9 @@ from minhan.domain import (
     Principal,
     ServiceError,
 )
+from minhan.evidence import EvidencePack
+from minhan.evidence import Passage as Passage
+from minhan.facts import Claim, Kind
 from minhan.grounding import independent_claims, operational, verified_claims
 from minhan.intent import (
     Intent,
@@ -61,13 +65,14 @@ from minhan.ragflow import (
 )
 from minhan.release import Release, select_versions, verify_provision
 from minhan.reserve import reserve
-from minhan.semantic import PlanProposal, QueryPlan, SemanticQuery
+from minhan.semantic import PlanProposal, QueryPart, QueryPlan, SemanticQuery
 from minhan.tables import (
     Rate,
     aligned_rows,
     missing_rate_input,
     rate_answer,
     render_total,
+    seniority_band,
     sum_request,
 )
 from minhan.tables import describe_cell as describe_cell
@@ -83,20 +88,6 @@ OLD = re.compile(r"\b(?:bản|quy định|quy chế|chính sách) (?:đã hết 
 
 def historical(question: str) -> bool:
     return bool(OLD.search(clean(question)))
-
-
-@dataclass(frozen=True)
-class Passage:
-    evidence: Evidence
-    locator: str
-    text: str
-    title: str = ""
-    cells: str = ""
-
-    rates: tuple[Rate, ...] = ()
-    heading: str = ""
-    pages: str = ""
-    conditions_locator: str = ""
 
 
 def paired_sources(parts: list[str]) -> dict[bool, str]:
@@ -160,14 +151,14 @@ def focus_rates(question: str, choices: list[Passage]) -> tuple[list[Passage], b
 
 def clarify_zone(question: str, choices: list[Passage]) -> str | None:
     """Ask only for a missing zone with two distinct authorized rates."""
-    if re.search(r"\bvùng\b", question, re.I):
+    if re.search(r"\bvung\b", folded(question)):
         return None
-    prompt = question.rstrip(" ?.!")
+    prompt = folded(question)
     candidates = {
         (p.evidence.mapping, p.locator, r)
         for p in choices
         for r in p.rates
-        if r.single_lookup(f"{prompt} vùng {r.zone}")
+        if r.single_lookup(f"{prompt} vung {r.zone}")
     }
     if len(candidates) != 2:
         return None
@@ -179,6 +170,35 @@ def clarify_zone(question: str, choices: list[Passage]) -> str | None:
     ):
         return None
     return f"Bạn muốn tra định mức cho vùng {x.zone} hay vùng {y.zone}?"
+
+
+def condition_question(part: QueryPart, choices: list[Passage]) -> str | None:
+    q = folded(part.span)
+    rates = {r for p in choices for r in p.rates}
+    if rates:
+        prompt = clarify_zone(part.span, choices) or missing_rate_input(part.span, rates)
+        if prompt:
+            return prompt
+    if (
+        part.measure.kind == Kind.LEAVE
+        and re.search(r"\b(?:phep nam|nghi phep)\b", q)
+        and re.search(r"\b(?:may|bao nhieu|so) ngay\b", q)
+        and not any(amount.unit == "nam" for amount in part.quantities)
+        and not re.search(r"\b\d+ nam\b", q)
+        and any(
+            " — " in p.text
+            and (
+                seniority_band(folded(p.text))
+                or (
+                    "phep nam theo tham nien" in folded(p.text)
+                    and re.fullmatch(r"\d+ nam", folded(p.text.split(" — ")[-1]))
+                )
+            )
+            for p in choices
+        )
+    ):
+        return "Bạn đã làm việc được bao nhiêu năm?"
+    return None
 
 
 def prioritize_parts(choices: list[Passage], parts: list[str]) -> list[Passage]:
@@ -907,7 +927,7 @@ class Runtime:
         question = query.question
         question_clean = clean(question)
         independent = query.independent
-        if not independent and query.parts[0].missing == "reference":
+        if any(part.missing == "reference" and part.unresolved_reference for part in query.parts):
             if turn:
                 turn.decision("MISSING_REFERENCE")
             mark("render")
@@ -1002,6 +1022,24 @@ class Runtime:
             if pair:
                 present = {bool(hit.mapping.provision_key) for hit in evidence}
                 queries = [q for legal, q in pair.items() if legal not in present]
+            elif independent and not old and not queries:
+                # Recover only uncovered spans, with the existing two-search ceiling.
+                present_ids = {e.mapping.logical_id for e in evidence}
+                queries = [
+                    part
+                    for part in independent
+                    if explicit_sources(part) - present_ids
+                    or (
+                        len(present_ids) == 1
+                        and not focus_rates(part, choices)[1]
+                        and not any(
+                            verified_claims(part, choices, [i], False, scope=search)
+                            for i, p in enumerate(choices)
+                            if not p.rates
+                        )
+                        and not missing_rate_input(part, {r for p in choices for r in p.rates})
+                    )
+                ][:2]
             if queries:
                 for part in queries:
                     if len(part) < 10:
@@ -1061,65 +1099,79 @@ class Runtime:
                 and not unsafe_content(" ".join((p.heading, p.text, p.cells, p.locator)))
             )
         ]
-        # Resolve each table question against all rows before any context
-        # pruning. Preserve prose candidates for the same single selector.
-        table_parts = []
-        for part in independent:
-            rows, exact = focus_rates(part, choices)
-            if exact:
-                table_parts.append(rows[0])
-        if not old and not independent and (clarification := clarify_zone(question_clean, choices)):
-            if turn:
-                turn.decision("AMBIGUOUS_ZONE")
-                turn.metadata["sources"] = [
-                    turn.evidence(p.evidence, p.locator)
-                    for p in choices
-                    if any(
-                        r.single_lookup(f"{question_clean.rstrip(' ?.!')} vùng {r.zone}")
-                        for r in p.rates
-                    )
-                ]
-            mark("render")
-            return refusal.model_copy(update={"status": "clarification", "answer": clarification})
         choices = list(
-            {(p.evidence.mapping, p.locator, p.text, p.heading): p for p in choices}.values()
+            {
+                p.reference: p
+                for p in choices
+                if not unsafe_content(
+                    " ".join(
+                        (
+                            documents[p.evidence.mapping.logical_id].title,
+                            p.heading,
+                            p.text,
+                            p.cells,
+                            p.locator,
+                        )
+                    )
+                )
+            }.values()
         )
         plan = None if independent else compose(question_clean, choices)
-        if not plan and not independent and not sum_request(question_clean):
-            prompt = missing_rate_input(question_clean, {r for p in choices for r in p.rates})
+        pack = EvidencePack.bind(query, search, choices, plan, bool(pair))
+        if not pack.covered(choices):
+            return decline("INCOMPLETE_SOURCES")
+        if len(query.parts) == 1 and query.parts[0].unresolved_reference:
+            return refusal.model_copy(
+                update={
+                    "status": "clarification",
+                    "answer": "Bạn muốn hỏi về chính sách hoặc thủ tục nào?",
+                }
+            )
+        # Decide over the complete, authorized table before exact-row filtering.
+        # One shared condition is asked once, even when multiple spans depend on it.
+        table_parts: list[Passage] = []
+        prompts: dict[str, list[list[Passage]]] = {}
+        visible = {m.logical_id for m in search.mappings}
+        for group in pack.groups:
+            part = group.part.span
+            eligible = [
+                p
+                for p in choices
+                if group.accepts(p)
+                and operational(p, search)
+                and not p.evidence.mapping.provision_key
+                and explicit_sources(p.heading + " " + p.text) <= visible
+            ]
+            if independent and group.required:
+                table_parts.extend(p for p in eligible if p.rates and p.reference in group.required)
+                continue
             if (
-                not prompt
-                and re.search(r"\b(?:phép năm|nghỉ phép)\b", question, re.I)
-                and re.search(r"\b(?:mấy|bao nhiêu|số) ngày\b", question, re.I)
-                and not re.search(r"\b\d+ năm\b", question, re.I)
-                and any(
-                    "thâm niên" in p.text.casefold()
-                    and "phép" in p.text.casefold()
-                    and " — " in p.text
-                    for p in choices
-                )
+                not eligible
+                or plan
+                or not group.sources.issubset(p.evidence.mapping.logical_id for p in eligible)
             ):
-                prompt = "Bạn đã làm việc được bao nhiêu năm?"
+                continue
+            rows, exact = focus_rates(part, eligible)
+            if exact:
+                if independent:
+                    table_parts.append(rows[0])
+                continue
+            prompt = condition_question(group.part, eligible)
             if prompt:
-                if turn:
-                    turn.decision("MISSING_CONDITION")
-                mark("render")
-                return refusal.model_copy(update={"status": "clarification", "answer": prompt})
-        if not independent and not plan and query.parts[0].missing and choices:
-            clarification = {
-                "grade": "Bạn muốn tra cho cấp bậc nào?",
-                "region": "Bạn muốn tra cho vùng nào?",
-                "seniority": "Bạn đã làm việc được bao nhiêu năm?",
-                "quantity": "Bạn muốn tính cho số lượng bao nhiêu?",
-                "condition": "Bạn có thể nói rõ trường hợp cần áp dụng không?",
-            }.get(query.parts[0].missing)
-            if clarification:
-                if turn:
-                    turn.decision("MISSING_CONDITION")
-                mark("render")
-                return refusal.model_copy(
-                    update={"status": "clarification", "answer": clarification}
-                )
+                prompts.setdefault(prompt, []).append(eligible)
+        if prompts:
+            question_back = max(prompts, key=lambda k: len(prompts[k]))
+            if turn:
+                turn.decision("AMBIGUOUS_ZONE" if " hay " in question_back else "MISSING_CONDITION")
+                turn.metadata["sources"] = [
+                    turn.evidence(p.evidence, p.locator)
+                    for p in dict.fromkeys(
+                        item for group_rows in prompts[question_back] for item in group_rows
+                    )
+                    if p.rates or seniority_band(folded(p.text))
+                ]
+            mark("render")
+            return refusal.model_copy(update={"status": "clarification", "answer": question_back})
         if plan:
             choices = list(dict.fromkeys(choices[i] for i, _ in plan.inputs))
             direct = True
@@ -1179,13 +1231,15 @@ class Runtime:
         if direct and len(safe) != len(choices):
             return decline("UNSAFE_PASSAGE")
         choices = safe
-        choices = list({(p.evidence.mapping, p.locator, p.text): p for p in choices}.values())
+        choices = list({p.reference: p for p in choices}.values())
         choices.sort(key=lambda p: (bool(p.rates), relevance(p)), reverse=True)
         if focus:
             choices = prioritize_parts(choices, parts[-2:])
-        while choices and sum(len(p.text) for p in choices) > self.settings.max_context_chars:
-            choices.pop()
-        if not choices:
+        # Keep the conflict set intact for verification. A removed
+        # alternative must never make an ambiguous amount unique.
+        aligned = choices.copy()
+        choices = pack.fit(choices, self.settings.max_context_chars)
+        if not choices or not pack.covered(choices):
             return decline("NO_SAFE_CONTEXT")
         if plan:
             # Recompute with final indices after sorting and budget pruning.
@@ -1207,11 +1261,15 @@ class Runtime:
         mark("verification")
         if scope != await self.scope(repo, token, user, old):
             raise ServiceError(ErrorCode.STALE_SCOPE)
+        if any(i < 0 or i >= len(choices) for i in indices) or not pack.covered(
+            [choices[i] for i in indices]
+        ):
+            return decline("INCOMPLETE_SELECTION")
         if proposal and not query.permits(proposal):
             return decline("UNSUPPORTED_EVIDENCE")
         if pair and {bool(choices[i].evidence.mapping.provision_key) for i in indices} != set(pair):
             return decline("INCOMPLETE_PAIR")
-        if not indices or (
+        if (not indices and not (independent and any(g.required for g in pack.groups))) or (
             choices[0].rates
             and not direct
             and not independent
@@ -1227,9 +1285,16 @@ class Runtime:
             and (p.locator, p.text) == (review.locator, review.excerpt)
             and supports_question(review, pair.get(True, question_clean))
         )
+        links: dict[int, set[tuple[int, Claim]]] = {}
         claims = (
             {}
             if table_parts
+            or (
+                independent
+                and proposal
+                and not pair
+                and (proposal.parts or any(g.required for g in pack.groups))
+            )
             else verified_claims(
                 question_clean,
                 choices,
@@ -1241,12 +1306,17 @@ class Runtime:
             )
         )
         if not claims and proposal and independent and not pair:
-            claims, absent = independent_claims(independent, choices, proposal, search, reviewed)
+            claims, absent = independent_claims(pack, choices, proposal, reviewed, links, aligned)
             missing += absent
+            # Only verified groups can contribute indices or citations.
+            indices = list(claims)
         if not claims:
             return decline("UNSUPPORTED_EVIDENCE")
-        if proposal is not None and not proposal.confirms(claims):
+        if proposal is not None and not links and not proposal.confirms(claims):
             return decline("SEMANTIC_MISMATCH")
+        witnesses = pack.bind_claims(choices, claims, links)
+        if not witnesses or set(indices) != set(claims):
+            return decline("INCOMPLETE_PROOF")
         citations = []
         texts = []
         for idx in indices:
@@ -1268,15 +1338,44 @@ class Runtime:
             supported = " ".join(dict.fromkeys(c.text for c in claims[idx]))
             locator = option.locator + option.pages + option.conditions_locator
             texts.append(f"{supported} [{d.doc_id}, {locator}{version}]{expired}")
-            citations.append(
-                Citation(
-                    citation_id=uuid5(trace, str(idx)),
-                    doc_id=m.logical_id,
-                    version_id=m.version_id,
-                    version=d.version,
-                    locator=locator,
-                )
+            origin = CitationOrigin(
+                scope.as_of,
+                old,
+                option.evidence.chunk_id,
+                digest(option.evidence.excerpt),
+                digest(
+                    [
+                        d.sha256,
+                        option.heading,
+                        option.text,
+                        option.cells,
+                        option.pages,
+                        option.conditions_locator,
+                        supported,
+                        [c.rule for c in claims[idx]],
+                        [
+                            (w.request.part.start, w.request.part.end, w.ref.content_key)
+                            for w in witnesses
+                            if w.ref == option.reference
+                        ],
+                    ]
+                ),
             )
+            citation = Citation(
+                citation_id=origin.identifier(
+                    trace, self.release.fingerprint, m.version_id, locator
+                ),
+                doc_id=m.logical_id,
+                version_id=m.version_id,
+                version=d.version,
+                locator=locator,
+            )
+            citation._origin = origin
+            citations.append(citation)
+            for j, pairs in links.items():
+                group = pack.groups[j]
+                if group.formula and idx == max({i for i, _ in pairs}, key=indices.index):
+                    texts.append(group.formula)
         if plan:
             texts.append(plan.formula)
         if any(unsafe_content(text) for text in texts):
