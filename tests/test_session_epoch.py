@@ -111,3 +111,48 @@ async def test_revocation_during_audit_cannot_publish_success(test_database_dsn:
         async with engine.begin() as conn:
             await conn.execute(text("DROP TABLE alembic_version"))
         await engine.dispose()
+
+
+async def test_epoch_rollback_and_parallel_reauthentication(test_database_dsn: str) -> None:
+    engine = engine_for(IsolatedSettings(app_env="test", database_url=SecretStr(test_database_dsn)))
+    repo = PostgresRepository(engine, AS_OF)
+    auth = AuthService(repo, 120)
+
+    async def login() -> str:
+        return hash_token((await auth.login("epoch-test", PASSWORD)).token)
+
+    await migrate(engine, "head")
+    try:
+        await seed(engine, fixture_corpus(), AS_OF, (("epoch-test", "P-08", PASSWORD),))
+        await migrate(engine, "0008_citation_sources", downgrade=True)
+        old = await login()
+        assert await repo.principal(old)
+        await migrate(engine, "0009_acl_sessions")
+        assert await repo.principal(old) is None
+        before = await login()
+        async with engine.begin() as conn:
+            await conn.execute(text("UPDATE policy_state SET epoch=epoch+1"))
+            pending = asyncio.create_task(login())
+            await asyncio.sleep(0)
+        after = await pending
+        assert await repo.principal(before) is None and await repo.principal(after)
+        async with engine.begin() as conn:
+            await conn.execute(text("UPDATE policy_state SET epoch=epoch-1"))
+        assert await repo.principal(after) is None and await repo.principal(before) is None
+        current = await login()
+        assert await repo.principal(current)
+        await repo.revoke(current)
+        await migrate(engine, "0008_citation_sources", downgrade=True)
+        assert await repo.principal(current) is None
+        assert await repo.principal(old) is None
+        async with engine.connect() as conn:
+            assert not await conn.scalar(
+                text("SELECT count(*) FROM pg_trigger WHERE tgname='acl_sessions'")
+            )
+        await migrate(engine, "head")
+        assert await repo.principal(await login())
+    finally:
+        await migrate(engine, "base", downgrade=True)
+        async with engine.begin() as conn:
+            await conn.execute(text("DROP TABLE alembic_version"))
+        await engine.dispose()
