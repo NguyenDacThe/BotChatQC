@@ -15,7 +15,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, ConfigDict, Field, field_validator
-from sqlalchemy import insert, update
+from sqlalchemy import insert, select, update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import async_sessionmaker
 from starlette.exceptions import HTTPException
@@ -29,11 +29,13 @@ from minhan.chat import (
     route,
 )
 from minhan.config import Settings
-from minhan.db import PostgresRepository, engine_for, request_trace
+from minhan.db import PostgresRepository, citation_sources, engine_for, request_trace
 from minhan.domain import NEUTRAL_REFUSAL, PERSONAS, ErrorCode, Persona, Principal, ServiceError
+from minhan.kb import source
 from minhan.live import STAGE, STAGES, USAGE, Runtime, historical
 from minhan.observability import CURRENT, TraceMiddleware
 from minhan.readiness import probe_database, probe_ragflow
+from minhan.release import select_versions
 from minhan.security import AuthService, Repository, hash_token
 
 logger = logging.getLogger("minhan.request")
@@ -164,6 +166,9 @@ def create_app(
     )
     auth = AuthService(repo, config.session_ttl_seconds) if repo is not None else None
     runtime = Runtime.load(config)
+    sources = runtime
+    if not sources and not config.live_enabled and config.approved_kb_sha256 and engine:
+        sources = Runtime.load_sources(config)
     slots = asyncio.Semaphore(config.max_concurrency)
 
     @asynccontextmanager
@@ -353,18 +358,90 @@ def create_app(
 
     @app.get("/api/v1/documents/{doc_id}/source")
     async def document_source(
-        doc_id: str, access: Annotated[Access, Depends(require_access)]
-    ) -> None:
-        if config.live_enabled and (
-            not runtime
-            or not isinstance(access.repo, PostgresRepository)
-            or not await runtime.verified(access.repo)
-        ):
+        doc_id: str,
+        request: Request,
+        access: Annotated[Access, Depends(require_access)],
+        request_id: UUID | None = None,
+        citation_id: UUID | None = None,
+    ) -> Response:
+        missing = ServiceError(ErrorCode.NOT_FOUND)
+        repo = access.repo
+        if not sources or not isinstance(repo, PostgresRepository):
+            if config.live_enabled:
+                raise ServiceError(ErrorCode.UNAVAILABLE)
+            allowed = await repo.scope(access.token_hash, access.principal)
+            if not allowed or not any(m.logical_id == doc_id for m in allowed.mappings):
+                raise missing
             raise ServiceError(ErrorCode.UNAVAILABLE)
-        scope = await access.repo.scope(access.token_hash, access.principal)
-        if scope is None or not any(item.logical_id == doc_id for item in scope.mappings):
-            raise ServiceError(ErrorCode.NOT_FOUND)
-        raise ServiceError(ErrorCode.UNAVAILABLE)
+        if set(request.query_params) - {"citation_id", "request_id"} or len(
+            request.query_params.multi_items()
+        ) != len(request.query_params):
+            raise missing
+        binding = None
+        if request_id or citation_id:
+            if not request_id or not citation_id:
+                raise missing
+            async with repo.transaction() as conn:
+                binding = (
+                    await conn.execute(
+                        select(citation_sources)
+                        .join(request_trace)
+                        .where(
+                            citation_sources.c.citation_id == citation_id,
+                            citation_sources.c.request_id == request_id,
+                            citation_sources.c.token_hash == access.token_hash,
+                            citation_sources.c.release_pin == sources.release.fingerprint,
+                            request_trace.c.user_id == access.principal.user_id,
+                            request_trace.c.outcome == "ok",
+                        )
+                    )
+                ).one_or_none()
+            if not binding:
+                raise missing
+        old = bool(binding and binding.historical)
+        scope = await sources.scope(repo, access.token_hash, access.principal, old)
+        if not scope:
+            raise missing
+        permitted = [
+            m
+            for m in scope.mappings
+            if m.logical_id == doc_id and (not binding or binding.version_id == m.version_id)
+        ]
+        if not permitted:
+            raise missing
+        doc = select_versions(sources.corpus, repo.as_of, old, sources.release).get(doc_id)
+        if not doc or access.principal.persona_id not in doc.allowed:
+            raise missing
+        if doc.kind == "PUBLIC_LAW":
+            # Only the exact reviewed provision is published, never a quarantined file.
+            excerpts = [
+                f.law.excerpt
+                for f in sources.release.files
+                if binding
+                and f.law
+                and f.record == doc.record_id
+                and f.law.locator == binding.locator
+                and any(m.provision_key == f.law.key for m in permitted)
+            ]
+            if len(excerpts) != 1:
+                raise missing
+            response = Response(excerpts[0], media_type="text/plain")
+        else:
+            try:
+                content = await asyncio.to_thread(source, sources.settings.dataset_root, doc)
+            except (ValueError, OSError):
+                raise ServiceError(ErrorCode.UNAVAILABLE) from None
+            response = Response(
+                content,
+                media_type="application/octet-stream",
+                headers={"Content-Disposition": "attachment", "X-Content-Type-Options": "nosniff"},
+            )
+        if (
+            scope != await sources.scope(repo, access.token_hash, access.principal, old)
+            or await repo.principal(access.token_hash) != access.principal
+        ):
+            raise ServiceError(ErrorCode.STALE_SCOPE)
+        return response
 
     @app.get("/api/v1/versions")
     async def versions(access: Annotated[Access, Depends(require_access)]) -> Versions:
@@ -400,6 +477,28 @@ def create_app(
         async with asyncio.timeout_at(request.state.deadline):
             reply = await answer(request, body, access)
             try:
+                if (
+                    reply.citations
+                    and runtime
+                    and reply._proof
+                    and isinstance(access.repo, PostgresRepository)
+                ):
+                    async with access.repo.transaction() as conn:
+                        await conn.execute(
+                            insert(citation_sources),
+                            [
+                                dict(
+                                    citation_id=c.citation_id,
+                                    request_id=reply.request_id,
+                                    token_hash=access.token_hash,
+                                    version_id=c.version_id,
+                                    locator=c.locator,
+                                    historical=reply._proof.historical,
+                                    release_pin=reply._proof.kb,
+                                )
+                                for c in reply.citations
+                            ],
+                        )
                 await reauthorize(body, access, reply)
             except (Exception, asyncio.CancelledError):
                 # The audit insert precedes this final check. Do not leave a

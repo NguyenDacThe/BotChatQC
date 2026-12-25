@@ -52,7 +52,7 @@ from minhan.domain import (
 from minhan.manifest import GAZETTE, ORIGINAL, WORD
 from minhan.security import Account
 
-SCHEMA_REVISION = "0007_session_revoke"
+SCHEMA_REVISION = "0008_citation_sources"
 metadata = MetaData(
     naming_convention={
         "ix": "ix_%(table_name)s_%(column_0_name)s",
@@ -283,6 +283,22 @@ request_trace = Table(
         name="usage",
     ),
     CheckConstraint("cost_usd >= 0 AND cost_usd <> 'NaN'::numeric", name="cost"),
+)
+
+citation_sources = Table(
+    "citation_sources",
+    metadata,
+    Column("citation_id", Uuid, primary_key=True),
+    Column(
+        "request_id", ForeignKey("request_trace.request_id", ondelete="CASCADE"), nullable=False
+    ),
+    Column("token_hash", ForeignKey("sessions.token_hash", ondelete="CASCADE"), nullable=False),
+    Column(
+        "version_id", ForeignKey("document_versions.version_id", ondelete="CASCADE"), nullable=False
+    ),
+    Column("locator", Text, nullable=False),
+    Column("historical", Boolean, nullable=False),
+    Column("release_pin", String(64), nullable=False),
 )
 
 eval_runs = Table(

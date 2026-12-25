@@ -4,10 +4,12 @@ import re
 from typing import TYPE_CHECKING
 
 from minhan.chat import explicit_sources
-from minhan.intent import folded
+from minhan.facts import Claim, Kind, clauses, extract, fact
+from minhan.intent import folded, unsafe_content
 from minhan.tables import TOTAL, render_total
 
 if TYPE_CHECKING:
+    from minhan.domain import AuthorizedScope
     from minhan.live import Passage
 
 
@@ -106,13 +108,14 @@ def _normalize(text: str) -> str:
     for a, b in (
         ("nguoi lao dong", "nhan vien"),
         ("nghi benh", "nghi om"),
+        ("ngay lich", "ngay theo lich"),
         ("bao gom", "gom"),
         ("quy trinh", "thu tuc"),
         ("truoc ngay", "truoc khi"),
         ("nghi giua ngay", "nghi trua"),
         ("de nghi", "yeu cau"),
         ("ngay phep", "ngay nghi phep"),
-        ("phep nam", "nghi phep nam"),
+        ("(?<!nghi )phep nam", "nghi phep nam"),
         ("dong viet nam", "vnd"),
         ("duoc phe duyet", "da duyet"),
         ("da phe duyet", "da duyet"),
@@ -135,76 +138,24 @@ def _range_matches(query: str, body: str) -> bool:
     return True
 
 
-# A heading may establish the subject, but the requested fact must be in the
-# sentence itself. Do not join a subject in one sentence to a different claim.
-_FACTS = (
-    (
-        r"ai (?:duoc|co|la|phai)|doi tuong|ap dung cho ai",
-        r"nhan vien|can bo|nguoi \w+|quan ly|truong phong|giam doc|thuc tap sinh|cong tac vien|bo phan \w+",
-    ),
-    (
-        r"dieu kien|khi nao duoc",
-        r"(?:neu|khi|phai|dieu kien la|du|it nhat|toi thieu|chi ap dung cho) \w+",
-    ),
-    (
-        r"thu tuc|cac buoc|trinh tu",
-        r"(?:nop|gui|lap|dien|trinh|dang ky|buoc \d+|phe duyet|tiep nhan) \w+",
-    ),
-    (
-        r"ngoai le|ngoai tru|tru khi",
-        r"(?:tru khi|ngoai tru|khong ap dung cho|ngoai le(?: \w+){0,4} (?:la|khi|ap dung|cho)) \w+",
-    ),
-    (r"luu (?:trong )?bao lau|thoi han luu", r"luu(?: tru)?(?: \w+){0,4} \d+ (?:ngay|thang|nam)"),
-)
-_COMPONENTS = re.compile(
-    r"\b(?:gom|thanh phan|(?:giay to|chung tu) (?:gi|nao)|ho so (?:can|yeu cau) (?:nhung )?gi)\b"
-)
-_DOCUMENT_ITEM = re.compile(
-    r"\b(?:don|giay|phieu|xac nhan|bien ban|bien lai|hoa don|chung tu|ban sao|"
-    r"bao cao|hop dong|to khai|bieu mau|de xuat|bang ke|minh chung|quyet dinh|mau \w+)\b"
-)
+def _claim(p: "Passage", text: str, q: str = "") -> Claim | None:
+    m = p.evidence.mapping
+    body = _normalize(text)
+    table = " — " in text or text.count(" | ") >= 2
+    bound = extract(q, body, table) if q else fact(body, Kind.POLICY, "", "")
+    if not bound or q and not _matches(q, p, text):
+        return None
+    return Claim(m.logical_id, m.version_id, p.locator, text, bound)
 
 
-def _fact_present(q: str, sentence: str) -> bool:
-    if _COMPONENTS.search(q):
-        if re.search(r"\b(?:ho so|giay to|chung tu)\b", q):
-            listing = re.search(
-                r"\b(?:gom|can co|can nop|kem theo|phai nop|thanh phan|bao ham) (.+)", sentence
-            )
-            if (
-                not listing
-                or not _DOCUMENT_ITEM.search(listing[1])
-                or re.search(r"\b(?:khong|chua) (?:bao )?(?:gom|can|phai|kem)\b", sentence)
-            ):
-                return False
-        elif not re.search(r"\b(?:gom|bao ham|la|can co) \w+", sentence):
-            return False
-    for request, fact in _FACTS:
-        if re.search(rf"\b(?:{request})\b", q) and not re.search(rf"\b(?:{fact})\b", sentence):
-            return False
-    if (
-        re.search(r"\b(?:tro cap|phu cap|luong|tien thuong|so tien|chi phi)\b", q)
-        and re.search(r"\b(?:muc|bao nhieu|may)\b", q)
-        and not re.search(r"\b(?:may|bao nhieu) (?:ngay|thang|gio|phan tram)\b", q)
-    ):
-        if not re.search(r"\b\d+ (?:trieu |nghin )?(?:vnd|dong|usd|phan tram)\b", sentence):
-            return False
-    for term in ("co hoa don", "du nam", "da duyet", "huong luong"):
-        if f" {term} " in q and f" khong {term} " not in q and f" khong {term} " in sentence:
-            return False
-    return True
+def _claims(q: str, p: "Passage") -> list[Claim]:
+    # A signed-off legal excerpt is an atomic unit, including exceptions.
+    spans = [p.text] if p.evidence.mapping.provision_key else clauses(p.text)
+    return [claim for span in spans if (claim := _claim(p, span, q))]
 
 
 def _supports(q: str, p: "Passage") -> bool:
-    # The extractor emits one table title, header and aligned row together.
-    sentences = (
-        [p.text] if " — " in p.text and not p.heading else re.split(r"(?<=[.!?;])\s+", p.text)
-    )
-    return any(
-        _fact_present(q, _normalize(sentence)) and _matches(q, p, sentence)
-        for sentence in sentences
-        if sentence.strip()
-    )
+    return bool(_claims(q, p))
 
 
 def _matches(q: str, p: "Passage", sentence: str) -> bool:
@@ -273,17 +224,6 @@ def _matches(q: str, p: "Passage", sentence: str) -> bool:
         return False
     if " ty le " in q and " phan tram " not in body:
         return False
-    if " nghi phep " in q and re.search(r"\b(?:bao nhieu|may) ngay\b", q):
-        if not _RANGE.search(body):
-            if re.search(r"\b(?:khong duoc|khong ap dung|khong co quyen) nghi phep\b", body):
-                return False
-            if not re.search(
-                r"\b(?:nghi phep(?: nam)?(?: la| duoc| toi da)? \d+ ngay|\d+ ngay nghi phep)\b",
-                body,
-            ):
-                return False
-            if re.search(r"\b(?:nop don|bao truoc|truoc \d+ ngay|thoi han nop)\b", body):
-                return False
     # Require content-bearing words beyond the requested measure. Unknown
     # subjects cannot be explained by a matching number alone.
     core = re.sub(
@@ -307,24 +247,33 @@ def _matches(q: str, p: "Passage", sentence: str) -> bool:
     return len(common) >= min(2, len(terms)) and 2 * len(common) >= len(terms)
 
 
-def verified_selection(
+def verified_claims(
     question: str,
     choices: list["Passage"],
     indices: list[int],
     direct: bool,
     *,
     reviewed: frozenset["Passage"] = frozenset(),
-) -> bool:
+    scope: "AuthorizedScope | None" = None,
+) -> dict[int, list[Claim]]:
     if (
         not indices
         or len(indices) > 3
         or len(set(indices)) != len(indices)
         or any(type(i) is not int or not 0 <= i < len(choices) for i in indices)
     ):
-        return False
+        return {}
     chosen = [choices[i] for i in indices]
+    requested_ids = explicit_sources(question)
+    if requested_ids and requested_ids != {p.evidence.mapping.logical_id for p in chosen}:
+        return {}
+    # The authorized snapshot enforces one immutable version per logical ID.
+    if scope is not None and any(p.evidence.mapping not in scope.mappings for p in chosen):
+        return {}
     if any(
         not p.evidence.mapping.active
+        or not p.evidence.mapping.version_id.int
+        or unsafe_content(" ".join((p.heading, p.text, p.title, p.locator, p.cells)))
         or p.evidence.mapping.bucket == "G-LOCK"
         or (p.evidence.mapping.provision_key is not None and p not in reviewed)
         or not p.locator.strip()
@@ -333,31 +282,40 @@ def verified_selection(
         or (re.match(r"^Điều \d+\.", p.heading) and p.heading.split(".")[0] != p.locator)
         for p in chosen
     ):
-        return False
+        return {}
+
+    def single(text: str) -> dict[int, list[Claim]]:
+        claim = _claim(chosen[0], text)
+        return {indices[0]: [claim]} if claim else {}
+
     if direct:
         if len(chosen) != 1:
-            return False
+            return {}
         row = chosen[0]
         if total := TOTAL.fullmatch(question):
             result = render_total(row.rates, total[1].upper(), total[2].upper())
             if not result:
-                return False
+                return {}
             rendered, band = result
         else:
             cells = [r for r in row.rates if r.single_lookup(question)]
             if len(cells) != 1 or cells[0].unit != "VND/người":
-                return False
+                return {}
             rendered, band = cells[0].render(), cells[0].band
-        return row.text.startswith(rendered + " ") and row.locator.endswith(", " + band)
+        return (
+            single(rendered)
+            if row.text.startswith(rendered + " ") and row.locator.endswith(", " + band)
+            else {}
+        )
     # Commencement is verified separately against the pinned provision.
     if (
         len(chosen) == 1
         and chosen[0].evidence.mapping.provision_key
         and "hiệu lực" in chosen[0].text.casefold()
     ):
-        return True
+        return single(chosen[0].text)
     if _CALC.search(folded(question)) or re.search(r"\d\s*[+*/×-]\s*\d", question):
-        return False
+        return {}
     parts = []
     for clause in re.split(r"\s+v[àa]\s+|[,;?]+", question, flags=re.I):
         q = _normalize(re.sub(r"\btl[\s–-]*\d+\b", " ", clause, flags=re.I))
@@ -371,37 +329,56 @@ def verified_selection(
         }:
             parts.append((q, explicit_sources(clause)))
     if not parts or len(parts) > 8:
-        return False
+        return {}
     # A bare historical request can only identify a unique archived source.
     if len(parts) == 1 and re.fullmatch(r" (?:phien )?ban cu (?:thi sao |the nao )?", parts[0][0]):
-        return len({p.evidence.mapping for p in choices}) == 1 and len(chosen) == 1
-    used = set()
+        if len({p.evidence.mapping for p in choices}) == 1 and len(chosen) == 1:
+            return single(chosen[0].text)
+        return {}
+    used: dict[int, list[Claim]] = {}
     for q, refs in parts:
-        matches = []
+        values = set()
+        covered = False
         for i, p in enumerate(choices):
             if refs and p.evidence.mapping.logical_id not in refs:
                 continue
             if p.rates:
-                ok = any(r.matches(question) for r in p.rates) and any(
+                rates = [r for r in p.rates if r.matches(question) and r.unit == "VND/người"]
+                if len(rates) != 1 or not any(
                     x in q for x in (" luu tru ", " cong tac ", " phu cap an ")
-                )
+                ):
+                    continue
+                rendered = rates[0].render()
+                if not p.text.startswith(rendered + " ") or not p.locator.endswith(
+                    ", " + rates[0].band
+                ):
+                    continue
+                candidates = [_claim(p, rendered)]
             elif p.evidence.mapping.provision_key and "hiệu lực" in p.text.casefold():
-                ok = " hieu luc " in q
+                candidates = [_claim(p, p.text)] if p in reviewed and " hieu luc " in q else []
             else:
-                ok = _supports(q, p)
-            if ok:
-                matches.append(i)
-        covered = set(indices).intersection(matches)
-        if not covered:
-            return False
-        used.update(covered)
-        # Reject conflicting quantities even if the selector hid one option.
-        for unit in re.findall(rf"\b(?:bao nhieu|may|so) ({_UNITS})\b", q):
-            values = {
-                v
-                for i in matches
-                for v in re.findall(rf"\b(\d+) {unit}\b", _normalize(choices[i].text))
-            }
-            if len(values) > 1:
-                return False
-    return used == set(indices)
+                candidates = list(_claims(q, p))
+            for c in candidates:
+                if not c:
+                    continue
+                if c.evidence.unit:
+                    values.add((c.evidence.value, c.evidence.unit))
+                if i in indices:
+                    covered = True
+                    group = used.setdefault(i, [])
+                    if c not in group:
+                        group.append(c)
+        if not covered or len(values) > 1:
+            return {}
+    return used if set(used) == set(indices) else {}
+
+
+def verified_selection(
+    question: str,
+    choices: list["Passage"],
+    indices: list[int],
+    direct: bool,
+    *,
+    reviewed: frozenset["Passage"] = frozenset(),
+) -> bool:
+    return bool(verified_claims(question, choices, indices, direct, reviewed=reviewed))

@@ -42,8 +42,6 @@ services:
   web:
     image: ghcr.io/langfuse/langfuse:4.105.0@sha256:e624f3c74093c8c3824adae1e2aca9e671f4a570fd77a514b83702ae8322a2b7
     depends_on: *storage
-    ports: ["127.0.0.1:3301:3000"]
-    networks: [default, frontend]
     # The signed-in UI checks for updates independently of OSS telemetry.
     extra_hosts:
       - "langfuse.com=127.0.0.1"
@@ -68,6 +66,33 @@ services:
     healthcheck:
       <<: *health
       start_period: 150s
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/api/public/health').then(r=>process.exit(r.ok?0:1))"]
+  # Docker Desktop cannot publish directly from an internal-only network.
+  # This unprivileged relay has no application credentials or storage.
+  ingress:
+    image: ghcr.io/langfuse/langfuse:4.105.0@sha256:e624f3c74093c8c3824adae1e2aca9e671f4a570fd77a514b83702ae8322a2b7
+    depends_on:
+      web: {condition: service_healthy}
+    networks: [frontend, default]
+    ports: ["127.0.0.1:3301:3000"]
+    user: "1000:1000"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    entrypoint: ["node", "-e"]
+    command:
+      - |
+        const net = require("node:net");
+        net.createServer(client => {
+          const upstream = net.connect(3000, "web");
+          const close = () => { client.destroy(); upstream.destroy(); };
+          for (const socket of [client, upstream]) {
+            socket.on("error", close).on("close", close).setTimeout(120000, close);
+          }
+          client.pipe(upstream).pipe(client);
+        }).listen(3000, "0.0.0.0");
+    healthcheck:
+      <<: *health
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/api/public/health').then(r=>process.exit(r.ok?0:1))"]
   worker:
     image: ghcr.io/langfuse/langfuse-worker:4.105.0@sha256:7f25047285bf1dc7f3e76bcf58cf96f8875543499595a4440819983f0d09823a
@@ -124,4 +149,8 @@ volumes:
 networks:
   frontend:
   default:
+    name: minhan-langfuse_private
     internal: true
+    enable_ipv6: false
+    driver_opts:
+      com.docker.network.bridge.gateway_mode_ipv4: isolated

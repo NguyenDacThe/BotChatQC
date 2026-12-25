@@ -37,7 +37,7 @@ from minhan.domain import (
     Principal,
     ServiceError,
 )
-from minhan.grounding import verified_selection
+from minhan.grounding import verified_claims
 from minhan.intent import unsafe_content
 from minhan.kb import EMBEDDING, clean, digest, passages, plain, source
 from minhan.legal_intent import internal_subject, supports_question
@@ -116,7 +116,7 @@ def focus_rates(question: str, choices: list[Passage]) -> tuple[list[Passage], b
                 row,
                 text=explanation + " " + row.text,
                 cells="",
-                locator=f"{row.locator}, {band}",
+                locator=f"{row.locator.removesuffix(', ' + band)}, {band}",
             )
         ], True
     matches = {
@@ -130,7 +130,10 @@ def focus_rates(question: str, choices: list[Passage]) -> tuple[list[Passage], b
         return rest, False
     (_, locator, rate), p = next(iter(matches.items()))
     exact = replace(
-        p, text=rate.render() + " " + p.text, cells="", locator=f"{locator}, {rate.band}"
+        p,
+        text=rate.render() + " " + p.text,
+        cells="",
+        locator=f"{locator.removesuffix(', ' + rate.band)}, {rate.band}",
     )
     if rate.single_lookup(question) and ("cũ" not in question.casefold() or OLD.search(question)):
         return [exact], True
@@ -382,6 +385,14 @@ class Runtime:
             or s.embedding_model != EMBEDDING.split("@")[0]
             or s.llm_base_url != "https://api.openai.com/v1"
         ):
+            return None
+        return cls.load_sources(s)
+
+    @classmethod
+    def load_sources(cls, s: Settings) -> "Runtime | None":
+        """Verify the local release without enabling any paid dispatch."""
+        pin = s.approved_kb_sha256
+        if not pin:
             return None
         corpus = validate(s.dataset_root)
         receipt = Release.model_validate_json(
@@ -895,7 +906,10 @@ class Runtime:
             and (p.locator, p.text) == (review.locator, review.excerpt)
             and supports_question(review, pair.get(True, question_clean))
         )
-        if not verified_selection(question_clean, choices, indices, direct, reviewed=reviewed):
+        claims = verified_claims(
+            question_clean, choices, indices, direct, reviewed=reviewed, scope=search
+        )
+        if not claims:
             return decline("UNSUPPORTED_EVIDENCE")
         citations = []
         texts = []
@@ -915,7 +929,8 @@ class Runtime:
                 else ""
             )
             version = "" if m.provision_key else f", v{d.version}"
-            texts.append(f"{option.text} [{d.doc_id}, {option.locator}{version}]{expired}")
+            supported = " ".join(dict.fromkeys(c.text for c in claims[idx]))
+            texts.append(f"{supported} [{d.doc_id}, {option.locator}{version}]{expired}")
             citations.append(
                 Citation(
                     citation_id=uuid5(trace, str(idx)),
