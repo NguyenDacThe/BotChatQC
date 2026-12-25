@@ -2,6 +2,7 @@
 
 import re
 from dataclasses import dataclass
+from decimal import Decimal
 from enum import StrEnum
 
 from minhan.intent import folded
@@ -69,3 +70,66 @@ def quantities(text: str) -> tuple[Quantity, ...]:
         if operand := quantity(text[start : tokens[i].end()]):
             result.append(operand)
     return tuple(result)
+
+
+@dataclass(frozen=True)
+class Operand:
+    rate: Decimal
+    quantity: Quantity
+    unit: str
+    witness: str
+    conditions: tuple[str, ...] = ()
+    source: int = 0
+    quantity_source: int | None = None
+
+    @property
+    def user_supplied(self) -> bool:
+        return self.quantity_source is None
+
+    @property
+    def product(self) -> Decimal:
+        return self.rate * self.quantity.count
+
+    def expression(self, *, compact: bool = False) -> str:
+        base = money(self.rate)
+        return base if compact and self.quantity.count == 1 else f"{base} × {self.quantity.count}"
+
+
+def money(amount: Decimal) -> str:
+    return f"{amount:,}".replace(",", ".")
+
+
+@dataclass(frozen=True)
+class Calculation:
+    operands: tuple[Operand, ...]
+    # The index addresses the final, scoped passage list.
+    inputs: tuple[tuple[int, str], ...]
+    compact: bool = False
+
+    def __post_init__(self) -> None:
+        if not self.operands or len({o.unit for o in self.operands}) != 1:
+            raise ValueError("Unaligned operands")
+        refs = {i for i, _ in self.inputs}
+        if any(
+            not o.witness
+            or o.source not in refs
+            or o.quantity.count <= 0
+            or (o.quantity_source is not None and o.quantity_source not in refs)
+            for o in self.operands
+        ):
+            raise ValueError("Unbound operand")
+
+    @property
+    def operation(self) -> Operation:
+        return Operation.SUM if len(self.operands) > 1 else Operation.MULTIPLY
+
+    @property
+    def result(self) -> Decimal:
+        return sum((o.product for o in self.operands), Decimal(0))
+
+    @property
+    def formula(self) -> str:
+        terms = " + ".join(o.expression(compact=self.compact) for o in self.operands)
+        origin = "bạn cung cấp" if all(o.user_supplied for o in self.operands) else "trong tài liệu"
+        counts = ", ".join(o.quantity.span for o in self.operands)
+        return f"Theo số lượng {origin} ({counts}), {terms} = {money(self.result)} {self.operands[0].unit}."

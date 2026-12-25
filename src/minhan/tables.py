@@ -6,7 +6,7 @@ from decimal import Decimal
 
 from minhan.intent import folded
 from minhan.kb import clean, plain
-from minhan.quantity import quantity
+from minhan.quantity import Calculation, Operand, Quantity, quantities
 
 PAIR = re.compile(r"(.+?) ([A-Z]) / ([A-Z])( .+)?")
 BAND = re.compile(r"([A-Z])([1-9][0-9]?)–\1([1-9][0-9]?)")
@@ -96,41 +96,35 @@ class Rate:
 class SumRequest:
     grade: str
     zone: str
-    terms: tuple[tuple[str, int], ...]
+    terms: tuple[tuple[str, Quantity], ...]
 
 
 def sum_request(question: str) -> SumRequest | None:
     """Shared grade and zone, a period and explicit quantity per operand."""
     q = question.casefold().strip(" ?.!")
     grades_found = re.findall(r"\b[a-z]\d+\b", q)
-    zones = re.findall(r"\bvùng ([a-z])\b", q)
-    if len(grades_found) != 1 or len(zones) != 1 or not re.search(r"\b(?:tổng|cộng)\b", q):
+    region = "vung" if q.isascii() else "vùng"
+    zones = re.findall(rf"\b{region} ([a-z])\b", q)
+    if len(grades_found) != 1 or len(zones) != 1 or not re.search(r"\b(?:tong|cong)\b", folded(q)):
         return None
-    q = re.sub(r"\bmột (?=ngày|đêm)", "1 ", q)
-    q = re.sub(r"\b(?:[a-z]\d+|vùng [a-z])\b", " ", q)
-    parts = re.split(r"\s+(?:và|cộng)\s+", q)
+    q = re.sub(rf"\b(?:[a-z]\d+|{region} [a-z])\b", " ", q)
+    parts = re.split(r"\s+(?:va|cong)\s+" if q.isascii() else r"\s+(?:và|cộng)\s+", q)
     if not 2 <= len(parts) <= 3:
         return None
     terms = []
     for part in parts:
-        # Multi-term arithmetic requires explicit numeric operands after
-        # normalization of unit rates. Single-term counts can be spelled out.
-        if not re.search(r"\b[1-9][0-9]{0,5} (?:ngày|đêm)\b", part):
-            return None
-        lookup = quantity_lookup(part)
+        lookup = _operand_lookup(part)
         if not lookup:
             return None
-        label, count = lookup
-        terms.append((f"{label} {grades_found[0]} vùng {zones[0]}", count))
+        label, amount = lookup
+        terms.append((f"{label} {grades_found[0]} {region} {zones[0]}", amount))
     return SumRequest(grades_found[0].upper(), zones[0].upper(), tuple(terms))
 
 
 def render_total(cells: tuple[Rate, ...], request: SumRequest) -> tuple[str, str] | None:
     rates: list[Rate] = []
-    terms = []
-    total = Decimal(0)
-    descriptions = []
-    for label, count in request.terms:
+    operands = []
+    for label, amount in request.terms:
         matches = [r for r in cells if r.single_lookup(label)]
         if len(matches) != 1:
             return None
@@ -138,37 +132,45 @@ def render_total(cells: tuple[Rate, ...], request: SumRequest) -> tuple[str, str
         if rate in rates or not rate_answer(rate, label) or rates and rate.band != rates[0].band:
             return None
         rates.append(rate)
-        terms.append(rate.amount if count == 1 else f"{rate.amount} × {count}")
-        total += Decimal(rate.amount.replace(".", "")) * count
-        descriptions.append(f"{count} {rate.period}")
-    rendered = f"{total:,}".replace(",", ".")
+        operands.append(
+            Operand(
+                Decimal(rate.amount.replace(".", "")),
+                amount,
+                rate.unit,
+                rate.render(),
+                (rate.band, rate.zone),
+            )
+        )
     explanation = " ".join(r.render() for r in rates)
-    explanation += f" Theo số lượng bạn cung cấp ({', '.join(descriptions)}), {' + '.join(terms)} = {rendered} VND/người."
-    return explanation, rates[0].band
+    calc = Calculation(tuple(operands), ((0, explanation),), compact=True)
+    return explanation + " " + calc.formula, rates[0].band
 
 
-_QUANTITY = re.compile(r"\b(\w+)\s+(ngày|đêm|ngay|dem)\b", re.I)
 _TOTAL_WORDS = re.compile(
     r"\b(?:tính tổng|tổng cộng|tổng tiền|tổng|tính|số tiền|trong|tinh tong|tong cong|tong tien|tong|tinh|so tien)\b",
     re.I,
 )
 
 
-def quantity_lookup(question: str) -> tuple[str, int] | None:
-    """Remove only the explicit multiplier. The rest must pass single_lookup."""
-    values = [m for m in _QUANTITY.finditer(question) if quantity(m[0])]
+def _operand_lookup(question: str) -> tuple[str, Quantity] | None:
+    values = [q for q in quantities(question) if q.unit in {"ngay", "dem"}]
     if len(values) != 1 or re.search(r"[+*/×−-]|\d[.,]\d", question):
         return None
-    value = values[0]
-    lookup = _TOTAL_WORDS.sub(" ", question[: value.start()] + value[2] + question[value.end() :])
-    operand = quantity(value[0])
-    return (" ".join(lookup.split()), operand.count) if operand else None
+    (amount,) = values
+    before, _, after = question.partition(amount.span)
+    lookup = _TOTAL_WORDS.sub(" ", before + amount.span.split()[-1] + after)
+    return " ".join(lookup.split()), amount
+
+
+def quantity_lookup(question: str) -> tuple[str, int] | None:
+    match = _operand_lookup(question)
+    return (match[0], match[1].count) if match else None
 
 
 def multiply(rate: str, count: int, period: str, unit: str) -> str:
-    result = Decimal(rate.replace(".", "")) * count
-    total = f"{result:,}".replace(",", ".")
-    return f"Theo số lượng bạn cung cấp ({count} {period}), {rate} × {count} = {total} {unit}."
+    amount = Quantity(count, folded(period), f"{count} {period}")
+    operand = Operand(Decimal(rate.replace(".", "")), amount, unit, rate)
+    return Calculation((operand,), ((0, rate),)).formula
 
 
 _DAILY = re.compile(

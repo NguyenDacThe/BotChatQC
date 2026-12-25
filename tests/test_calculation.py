@@ -72,6 +72,18 @@ def setup_runtime(
     [
         (TOTAL, COST, "80 × 3 + 500 × 2 = 1.240 VND/người", "bạn cung cấp"),
         (DURATION, TRIP, "80 × 3 = 240 VND/người", "trong tài liệu"),
+        (
+            DURATION,
+            TRIP.replace("3 ngày", "hai mươi lăm ngày"),
+            "80 × 25 = 2.000 VND/người",
+            "trong tài liệu",
+        ),
+        (
+            TOTAL.replace("3 ngày", "bốn ngày"),
+            COST,
+            "80 × 4 + 500 × 2 = 1.320 VND/người",
+            "bạn cung cấp",
+        ),
     ],
 )
 async def test_composed_sources(

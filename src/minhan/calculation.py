@@ -1,27 +1,14 @@
 """Closed, extractive joins for POL-04. No executable expression language."""
 
 import re
-from dataclasses import dataclass
 from decimal import Decimal
 from typing import TYPE_CHECKING
 
-from minhan.quantity import Operation, quantity
+from minhan.quantity import Calculation, Operand, quantity
 from minhan.tables import Rate, daily_amount, rate_answer, simple_heading, sum_request
 
 if TYPE_CHECKING:
     from minhan.live import Passage
-
-
-@dataclass(frozen=True)
-class Calculation:
-    operation: Operation
-    # One witness per input. Never attach one source's conditions to another.
-    inputs: tuple[tuple[int, str], ...]
-    formula: str
-
-
-def _money(value: Decimal) -> str:
-    return f"{value:,}".replace(",", ".")
 
 
 def _rate(candidates: list["Passage"], lookup: str) -> list[tuple[int, Rate]]:
@@ -37,7 +24,7 @@ def _rate(candidates: list["Passage"], lookup: str) -> list[tuple[int, Rate]]:
 # A filing deadline, an example, or the duration of a different activity cannot.
 _ACTIVITY = r"(?:chuyến công tác|khóa đào tạo|đợt kiểm thử) [\w ]{1,44}?"
 _DURATION = re.compile(
-    rf"(?P<name>{_ACTIVITY}) đã được (?:phê )?duyệt (?:kéo dài|trong) (?P<count>\w+ (?P<unit>ngày|đêm))\.?",
+    rf"(?P<name>{_ACTIVITY}) đã được (?:phê )?duyệt (?:kéo dài|trong) (?P<count>[\w ]{{1,32}} (?P<unit>ngày|đêm))\.?",
     re.I,
 )
 
@@ -68,9 +55,16 @@ def _document_count(question: str, choices: list["Passage"]) -> Calculation | No
     if len(rates) != 1:
         return None
     j, r = rates[0]
-    total = Decimal(r.amount.replace(".", "")) * amount.count
-    formula = f"Theo số lượng trong tài liệu ({source['count']}), {r.amount} × {amount.count} = {_money(total)} {r.unit}."
-    return Calculation(Operation.MULTIPLY, ((j, r.render()), (i, choices[i].text)), formula)
+    term = Operand(
+        Decimal(r.amount.replace(".", "")),
+        amount,
+        r.unit,
+        r.render(),
+        (r.band, r.zone, source["name"]),
+        j,
+        i,
+    )
+    return Calculation((term,), ((j, r.render()), (i, choices[i].text)))
 
 
 def compose(question: str, choices: list["Passage"]) -> Calculation | None:
@@ -84,13 +78,12 @@ def compose(question: str, choices: list["Passage"]) -> Calculation | None:
         return _document_count(question, choices)
     sources: list[tuple[int, str]] = []
     terms = []
-    total = Decimal(0)
     seen = set()
-    for lookup, count in request.terms:
+    for lookup, amount in request.terms:
         # A prose term has no grade/region axes. Both monetary dimensions
         # must still agree (VND/person, corresponding day/night count).
-        label = lookup.removesuffix(f" {request.grade.lower()} vùng {request.zone.lower()}")
-        probe = re.sub(r"\b(ngày|đêm)\b", rf"{count} \1", label)
+        label = lookup.rsplit(" ", 3)[0]
+        probe = re.sub(r"\b(ngày|đêm|ngay|dem)\b", amount.span, label)
         rows = _rate(choices, lookup)
         prose = [
             (i, a)
@@ -113,12 +106,8 @@ def compose(question: str, choices: list["Passage"]) -> Calculation | None:
             return None
         seen.add((i, display))
         sources.append((i, display))
-        terms.append(f"{_money(value)} × {count}")
-        total += value * count
+        conditions = (rows[0][1].band, rows[0][1].zone) if rows else ()
+        terms.append(Operand(value, amount, unit, display, conditions, i))
     if not {bool(choices[i].rates) for i, _ in sources} == {True, False}:
         return None
-    return Calculation(
-        Operation.SUM,
-        tuple(sources),
-        f"Theo số lượng bạn cung cấp, {' + '.join(terms)} = {_money(total)} VND/người.",
-    )
+    return Calculation(tuple(terms), tuple(sources))
