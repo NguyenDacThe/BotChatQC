@@ -326,6 +326,20 @@ async def test_publish_chat_revoke_withdraw(
                 await publish(conn, corpus, release, release.fingerprint, AS_OF)
             await conn.execute(update(ingestion_jobs).values(stage="parsing"))
             await publish(conn, corpus, release, release.fingerprint, AS_OF)
+            # Replaying an approved receipt must preserve job and version identities.
+            jobs = select(ingestion_jobs.c.job_id, ingestion_jobs.c.stage).order_by(
+                ingestion_jobs.c.job_id
+            )
+            active = (
+                select(versions.c.version_id)
+                .where(versions.c.active)
+                .order_by(versions.c.version_id)
+            )
+            first = (await conn.execute(jobs)).all(), (await conn.execute(active)).all()
+            assert len(first[0]) == len(release.files) and len(first[1]) == 2
+            await publish(conn, corpus, release, release.fingerprint, AS_OF)
+            assert (await conn.execute(jobs)).all() == first[0]
+            assert (await conn.execute(active)).all() == first[1]
         assert select_versions(corpus, AS_OF, True) == {cur.doc_id: old}
         live = settings.model_copy(
             update=dict(
