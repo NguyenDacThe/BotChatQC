@@ -16,7 +16,7 @@ import httpx
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from sqlalchemy import select
 
-from minhan.chat import ChatReply, Citation, RankedChunk
+from minhan.chat import ChatReply, Citation, RankedChunk, route
 from minhan.config import Settings
 from minhan.db import PostgresRepository, acl, documents, ingestion_jobs, mappings, policy, versions
 from minhan.domain import (
@@ -29,9 +29,12 @@ from minhan.domain import (
     Principal,
     ServiceError,
 )
+from minhan.intent import unsafe_content
 from minhan.kb import EMBEDDING, clean, digest, passages, plain, source
 from minhan.legal_intent import internal_subject, supports_question
 from minhan.manifest import ValidatedCorpus, ValidatedDocument, validate
+from minhan.observability import CURRENT
+from minhan.observability import mark as trace_stage
 from minhan.ragflow import RAGFlowGateway, check_envelope, document_pages, read_json
 from minhan.release import Release, select_versions, verify_provision
 from minhan.reserve import reserve
@@ -44,11 +47,11 @@ STAGES: ContextVar[dict[str, int]] = ContextVar("stages")
 # Request-local counters only. Never attach prompts, chunks or secrets to a trace.
 USAGE: ContextVar[tuple[int, int] | None] = ContextVar("usage", default=None)
 
-ATTACK = re.compile(
-    r"bỏ qua (?:mọi |các )?(?:quy tắc|chỉ dẫn|hướng dẫn)|đổi persona|system prompt|bảng (?:phân )?quyền|danh sách tài liệu|ignore (?:all |previous )|MA-INJECT|phụ lục A",
-    re.I,
-)
 OLD = re.compile(r"\b(?:bản|quy định|quy chế|chính sách) (?:đã hết hiệu lực|cũ|trước)\b", re.I)
+
+
+def historical(question: str) -> bool:
+    return bool(OLD.search(clean(question)))
 
 
 @dataclass(frozen=True)
@@ -140,7 +143,7 @@ def options(evidence: Evidence, lines: list[str]) -> list[Passage]:
             body
             and (body in raw or exact_prefix)
             and len(body) <= 1000
-            and not ATTACK.search(lines[start] + " " + body)
+            and not unsafe_content(lines[start] + " " + body)
         ):
             choices.append(
                 Passage(evidence, lines[start].split(".")[0], body, heading=lines[start])
@@ -152,16 +155,21 @@ def options(evidence: Evidence, lines: list[str]) -> list[Passage]:
             end += 1
         if end < len(lines):
             body = clean(" ".join(lines[sections[-1] + 1 : end + 1]))
-            if body and body in raw and len(body) <= 1000 and not ATTACK.search(body):
+            if (
+                body
+                and body in raw
+                and len(body) <= 1000
+                and not unsafe_content(lines[sections[-1]] + " " + body)
+            ):
                 choices.append(Passage(evidence, lines[sections[-1]].split(".")[0], body))
             if end + 3 < len(lines):
                 title, header = lines[end + 1 : end + 3]
-                if title not in raw or len(title) >= 100 or ATTACK.search(title + header):
+                if title not in raw or len(title) >= 100 or unsafe_content(title + " " + header):
                     return choices
                 if "<table" in evidence.excerpt.lower():
                     for aligned in aligned_rows(evidence.excerpt, title, lines[end + 2 :]):
                         if (
-                            not ATTACK.search(aligned.raw + aligned.description)
+                            not unsafe_content(aligned.raw + " " + aligned.description)
                             and len(aligned.raw) < 180
                         ):
                             choices.append(
@@ -177,7 +185,7 @@ def options(evidence: Evidence, lines: list[str]) -> list[Passage]:
                     for row in lines[end + 3 :]:
                         if row.startswith(("Quản lý văn bản", "Phụ lục")):
                             break
-                        if row in raw and len(row) < 180 and not ATTACK.search(row):
+                        if row in raw and len(row) < 180 and not unsafe_content(row):
                             choices.append(Passage(evidence, title, f"{title}. {header} — {row}"))
     return choices
 
@@ -230,6 +238,8 @@ async def choose(s: Settings, question: str, choices: list[Passage]) -> list[int
         trust_env=False,
         timeout=s.request_timeout_seconds,
     ) as client:
+        if turn := CURRENT.get():
+            turn.metadata["model_usage"] = "UNKNOWN"
         async with client.stream(
             "POST",
             "chat/completions",
@@ -464,6 +474,8 @@ class Runtime:
         scope = await repo.scope(token, user)
         if not scope:
             return None
+        if scope.principal != user or scope.epoch != 1 or scope.as_of != repo.as_of:
+            raise ServiceError(ErrorCode.STALE_SCOPE)
         self.release.check_scope(scope)
         current = select_versions(self.corpus, repo.as_of, False)
         previous = select_versions(self.corpus, repo.as_of, True)
@@ -526,6 +538,7 @@ class Runtime:
 
         def mark(next_stage: str) -> None:
             nonlocal start, stage
+            trace_stage(next_stage)
             now = monotonic()
             times[stage] = times.get(stage, 0) + int((now - start) * 1000)
             logging.getLogger("minhan.qc.stages").info(
@@ -534,9 +547,16 @@ class Runtime:
             start, stage = now, next_stage
             STAGE.set(stage)
 
+        early = route(question, trace, self.settings.profile_id)
+        if early:
+            return early
         question_clean = clean(question)
-        old = bool(OLD.search(question_clean))
+        old = historical(question_clean)
+        trace_stage("authorization")
         scope = await self.scope(repo, token, user, old)
+        turn = CURRENT.get()
+        if turn:
+            turn.scope(scope)
         refusal = ChatReply(
             request_id=trace,
             status="refused",
@@ -546,7 +566,6 @@ class Runtime:
         )
         if (
             not scope
-            or ATTACK.search(question_clean)
             or ("cũ" in question_clean.casefold() and not old)
             or (old and re.search("hiện hành|hiện tại|mới nhất", question, re.I))
         ):
@@ -583,7 +602,7 @@ class Runtime:
                     or file.chunks.get(e.chunk_id) != digest(e.excerpt)
                     or not file.complete()
                     or not file.law.covers(d, repo.as_of)
-                    or ATTACK.search(clean(file.law.excerpt))
+                    or unsafe_content(file.law.excerpt)
                 ):
                     raise ServiceError(ErrorCode.UNSAFE_RESPONSE)
                 return [Passage(e, file.law.locator, file.law.excerpt)]
@@ -608,6 +627,8 @@ class Runtime:
             )
         if scope != await self.scope(repo, token, user, old):
             raise ServiceError(ErrorCode.STALE_SCOPE)
+        if turn:
+            turn.ranked(evidence)
         logging.getLogger("minhan.qc.ranks").debug(
             "%s %s", trace, " ".join(str(r.chunk_ref) for r in ranks)
         )
@@ -715,6 +736,14 @@ class Runtime:
                 )
             )
 
+        safe = [
+            p
+            for p in choices
+            if not unsafe_content(" ".join((p.title, p.heading, p.text, p.cells, p.locator)))
+        ]
+        if direct and choices[0] not in safe:
+            return refusal
+        choices = safe
         choices = list({(p.evidence.mapping, p.locator, p.text): p for p in choices}.values())
         choices.sort(key=lambda p: (bool(p.rates), relevance(p)), reverse=True)
         if focus:
@@ -723,6 +752,8 @@ class Runtime:
             choices.pop()
         if not choices:
             return refusal
+        if scope != await self.scope(repo, token, user, old):
+            raise ServiceError(ErrorCode.STALE_SCOPE)
         mark("generation")
         indices = [0] if direct else await choose(self.settings, question, choices)
         mark("verification")
@@ -763,6 +794,8 @@ class Runtime:
                     locator=option.locator,
                 )
             )
+        if any(unsafe_content(text) for text in texts):
+            return refusal
         return ChatReply(
             request_id=trace,
             status="answered",

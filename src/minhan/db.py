@@ -314,6 +314,9 @@ _authenticated = _account.join(sessions, users.c.user_id == sessions.c.user_id)
 def _active_session(token_hash: str) -> ColumnElement[bool]:
     return and_(
         sessions.c.token_hash == token_hash,
+        # The users_touch_updated_at trigger invalidates every pre-change login,
+        # including a persona reassignment followed by a change back.
+        sessions.c.created_at >= users.c.updated_at,
         users.c.active.is_(True),
         personas.c.active.is_(True),
         sessions.c.expires_at > func.clock_timestamp(),
@@ -409,7 +412,14 @@ class PostgresRepository:
             row = (await conn.execute(query)).mappings().one_or_none()
         return Account(_principal(row), row["password_hash"]) if row else None
 
-    async def issue(self, principal: Principal, token_hash: str, expires_at: datetime) -> bool:
+    async def issue(
+        self,
+        principal: Principal,
+        token_hash: str,
+        expires_at: datetime,
+        *,
+        verified_hash: str | None = None,
+    ) -> bool:
         query = (
             select(users.c.user_id)
             .select_from(_account)
@@ -421,6 +431,8 @@ class PostgresRepository:
             )
             .with_for_update()
         )
+        if verified_hash is not None:
+            query = query.where(users.c.password_hash == verified_hash)
         async with self.transaction() as conn:
             if (await conn.scalar(query)) is None:
                 return False

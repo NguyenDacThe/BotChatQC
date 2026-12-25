@@ -28,7 +28,9 @@ class IssuedSession:
 
 class Repository(Protocol):
     async def account(self, username: str) -> Account | None: ...
-    async def issue(self, principal: Principal, token_hash: str, expires_at: datetime) -> bool: ...
+    async def issue(
+        self, principal: Principal, token_hash: str, expires_at: datetime, *, verified_hash: str
+    ) -> bool: ...
     async def principal(self, token_hash: str) -> Principal | None: ...
     async def revoke(self, token_hash: str) -> None: ...
     async def scope(self, token_hash: str, principal: Principal) -> AuthorizedScope | None: ...
@@ -74,6 +76,8 @@ class AuthService:
             raise ServiceError(ErrorCode.AUTH_REQUIRED)
         token = secrets.token_urlsafe(32)
         expires_at = datetime.now(UTC) + timedelta(seconds=self.ttl)
-        if not await repo.issue(account.principal, hash_token(token), expires_at):
+        if not await repo.issue(
+            account.principal, hash_token(token), expires_at, verified_hash=password_hash
+        ):
             raise ServiceError(ErrorCode.AUTH_REQUIRED)
         return IssuedSession(account.principal.persona_id, token, expires_at)

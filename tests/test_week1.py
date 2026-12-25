@@ -18,6 +18,7 @@ from minhan.kb import PROFILE, acl_hash, check_anchors, digest, job_key
 from minhan.live import Runtime, options
 from minhan.main import create_app
 from minhan.manifest import ValidatedCorpus
+from minhan.observability import Turn
 from minhan.ragflow import validate_response, verify_documents
 from minhan.release import CheckedFile, Release, publish, select_versions
 from minhan.reserve import reserve
@@ -162,8 +163,17 @@ def test_budget_default_and_durable_slots(tmp_path: Path) -> None:
 async def test_publish_chat_revoke_withdraw(
     test_database_dsn: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    observed: list[Turn] = []
+
+    async def capture(turn: Turn) -> None:
+        observed.append(turn)
+
+    monkeypatch.setattr("minhan.observability.export", capture)
     settings = IsolatedSettings(
-        app_env="test", database_url=SecretStr(test_database_dsn), policy_as_of=AS_OF
+        app_env="test",
+        database_url=SecretStr(test_database_dsn),
+        policy_as_of=AS_OF,
+        langfuse_enabled=True,
     )
     engine = engine_for(settings)
     cur, other = fixture_corpus().documents
@@ -285,9 +295,10 @@ async def test_publish_chat_revoke_withdraw(
             return httpx.Response(
                 200,
                 json={
+                    "usage": {"prompt_tokens": 13, "completion_tokens": 4},
                     "choices": [
                         {"finish_reason": "stop", "message": {"content": '{"selected":[0]}'}}
-                    ]
+                    ],
                 },
             )
 
@@ -324,6 +335,26 @@ async def test_publish_chat_revoke_withdraw(
                 assert ("Hết hiệu lực" in response["answer"]) == (v == "1.0")
                 assert response["ranked_chunks"][0]["rank"] == 1
                 assert response["trace_id"] == r.headers["x-request-id"]
+                trace = observed[-1]
+                assert str(trace.request_id) == response["trace_id"]
+                assert trace.metadata["kb_version"] == release.fingerprint
+                assert trace.metadata["acl_version"] == release.acl
+                assert trace.metadata["model_usage"] == "OBSERVED"
+                assert trace.metadata["input_tokens"] == 13 and trace.metadata["output_tokens"] == 4
+                assert trace.metadata["cost"] == "UNKNOWN"
+                assert {
+                    "authentication",
+                    "intent",
+                    "guardrail",
+                    "authorization",
+                    "retrieval",
+                    "evidence_validation",
+                    "expansion",
+                    "ranking",
+                    "generation",
+                    "verification",
+                    "render",
+                } <= {name for name, _, _ in trace.spans}
             for injected in ("lock", "revoke"):
                 fault = injected
                 before = len(requests)
@@ -345,6 +376,8 @@ async def test_publish_chat_revoke_withdraw(
             r = await c.post("/api/v1/chat", json=body)
             assert r.status_code == 503 and "2 ngày" not in r.text
         async with engine.begin() as conn:
+            assert len(observed) == 8
+            assert "private canary" not in str([t.payload() for t in observed])
             assert len((await conn.execute(select(request_trace))).all()) == 6
             await publish(conn, corpus, release, release.fingerprint, AS_OF, withdraw=True)
             assert not await conn.scalar(select(versions.c.active).where(versions.c.active))

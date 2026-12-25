@@ -10,6 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from minhan.config import RAGFLOW_TAG, Settings
 from minhan.domain import AuthorizedScope, ErrorCode, Evidence, ProviderError, ServiceError
 from minhan.kb import digest
+from minhan.observability import mark
 from minhan.release import Release
 
 ID = Annotated[str, Field(min_length=1, max_length=128, pattern=r"^[a-zA-Z0-9_-]+$")]
@@ -234,7 +235,8 @@ async def verify_documents(client: httpx.AsyncClient, evidence: tuple[Evidence, 
         try:
             [doc] = body["data"]["docs"]
             if (
-                body["data"]["total"] != 1
+                type(body["data"]["total"]) is not int
+                or body["data"]["total"] != 1
                 or doc["id"] != mapping.document_id
                 or doc["dataset_id"] != mapping.dataset_id
                 or doc["name"] != mapping.source_name
@@ -301,7 +303,8 @@ class RAGFlowGateway:
             try:
                 rows = obj["data"]["chunks"]
                 if (
-                    obj["data"]["total"] != len(pins)
+                    type(obj["data"]["total"]) is not int
+                    or obj["data"]["total"] != len(pins)
                     or len(rows) != len(pins)
                     or {r["id"] for r in rows} != set(pins)
                 ):
@@ -311,7 +314,14 @@ class RAGFlowGateway:
                         r["dataset_id"] != m.dataset_id
                         or r["document_id"] != m.document_id
                         or r["docnm_kwd"] != m.source_name
-                        or not r["available"]
+                        or type(r["available"]) not in (bool, int)
+                        or r["available"] != 1
+                        or not isinstance(r["content"], str)
+                        or (
+                            "document_metadata" in r
+                            and r["document_metadata"]
+                            != {"logical_id": m.logical_id, "version_id": str(m.version_id)}
+                        )
                         or digest(r["content"]) != pins[r["id"]]
                     ):
                         raise ValueError
@@ -353,6 +363,7 @@ class RAGFlowGateway:
             "include_knowledge_compilation": False,
             "use_kg": False,
         }
+        mark("retrieval")
         try:
             async with asyncio.timeout(self.settings.dependency_timeout_seconds):
                 async with (
@@ -367,6 +378,7 @@ class RAGFlowGateway:
                     client.stream("POST", "/api/v1/retrieval", json=request) as response,
                 ):
                     body = await read_json(response, 256_000)
+                    mark("evidence_validation")
                     evidence = validate_response(body, scope, self.release)
                     if self.release:
                         await verify_documents(client, evidence)
