@@ -686,6 +686,94 @@ async def test_publish_chat_revoke_withdraw(
                 assert (await c.get(path, params=ref)).content == (
                     old_path if version == "1.0" else source_path
                 ).read_bytes()
+            # Stop *after* checksum verification, before bytes can be published.
+            # Execute concurrent DB changes on another transaction, never with sleeps.
+            from threading import Event
+
+            from minhan.db import sessions
+            from minhan.kb import source as read_source
+            from minhan.manifest import ValidatedDocument
+            from minhan.security import hash_token
+
+            async def interrupted_download(kind: str) -> None:
+                reached = asyncio.Event()
+                release_read = Event()
+                loop = asyncio.get_running_loop()
+                async_headers = await headers_for("sibling")
+
+                def blocked(root: Path, d: ValidatedDocument) -> bytes:
+                    payload = read_source(root, d)
+                    loop.call_soon_threadsafe(reached.set)
+                    assert release_read.wait(10)
+                    return payload
+
+                with monkeypatch.context() as patch:
+                    patch.setattr("minhan.main.source", blocked)
+                    task = asyncio.create_task(
+                        c.get(path, params=ref)
+                        if kind == "binding"
+                        else c.get(path, headers=async_headers)
+                    )
+                    try:
+                        await asyncio.wait_for(reached.wait(), 10)
+                        if kind == "logout":
+                            assert (
+                                await c.post("/api/v1/auth/logout", headers=async_headers)
+                            ).status_code == 204
+                        elif kind == "expire":
+                            async with engine.begin() as conn:
+                                await conn.execute(
+                                    update(sessions)
+                                    .where(
+                                        sessions.c.token_hash
+                                        == hash_token(async_headers["Authorization"].split()[1])
+                                    )
+                                    .values(expires_at=datetime.now(UTC) - timedelta(seconds=1))
+                                )
+                        elif kind == "binding":
+                            async with engine.begin() as conn:
+                                await conn.execute(
+                                    update(request_trace)
+                                    .where(request_trace.c.request_id == UUID(ref["request_id"]))
+                                    .values(outcome="unavailable")
+                                )
+                        else:
+                            async with engine.begin() as conn:
+                                await conn.execute(
+                                    update(acl)
+                                    .where(acl.c.logical_id == cur.doc_id)
+                                    .values(allowed=False)
+                                )
+                    finally:
+                        release_read.set()
+                    denied_source = await task
+                    assert denied_source.status_code in {401, 404, 503}, kind
+                    if kind == "binding":
+                        assert denied_source.status_code == 404
+                    assert (
+                        b"approved" not in denied_source.content
+                        and "Content-Disposition" not in denied_source.headers
+                    )
+                if kind == "acl":
+                    async with engine.begin() as conn:
+                        await conn.execute(
+                            update(acl)
+                            .where(
+                                acl.c.logical_id == cur.doc_id, acl.c.persona_id.in_(cur.allowed)
+                            )
+                            .values(allowed=True)
+                        )
+                if kind == "binding":
+                    async with engine.begin() as conn:
+                        await conn.execute(
+                            update(request_trace)
+                            .where(request_trace.c.request_id == UUID(ref["request_id"]))
+                            .values(outcome="ok")
+                        )
+                assert (await c.get(path, params=ref)).status_code == 200
+
+            for change_kind in ("logout", "expire", "acl", "binding"):
+                await interrupted_download(change_kind)
             before = len(reservations)
             outside = await c.post("/api/v1/chat", json=body | dict(as_of_date="2001-01-01"))
             assert outside.json()["status"] == "refused" and not outside.json()["citations"]

@@ -431,6 +431,8 @@ class RAGFlowGateway:
                     mark("evidence_validation")
                     evidence = validate_response(body, scope, self.release)
                     if self.release:
+                        if self.recheck:
+                            await self.recheck()
                         await verify_documents(
                             client,
                             evidence,

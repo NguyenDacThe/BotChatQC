@@ -406,21 +406,20 @@ def create_app(
         if request_id or citation_id:
             if not request_id or not citation_id:
                 raise missing
+            lookup = (
+                select(citation_sources)
+                .join(request_trace)
+                .where(
+                    citation_sources.c.citation_id == citation_id,
+                    citation_sources.c.request_id == request_id,
+                    citation_sources.c.token_hash == access.token_hash,
+                    citation_sources.c.release_pin == sources.release.fingerprint,
+                    request_trace.c.user_id == access.principal.user_id,
+                    request_trace.c.outcome == "ok",
+                )
+            )
             async with repo.transaction() as conn:
-                binding = (
-                    await conn.execute(
-                        select(citation_sources)
-                        .join(request_trace)
-                        .where(
-                            citation_sources.c.citation_id == citation_id,
-                            citation_sources.c.request_id == request_id,
-                            citation_sources.c.token_hash == access.token_hash,
-                            citation_sources.c.release_pin == sources.release.fingerprint,
-                            request_trace.c.user_id == access.principal.user_id,
-                            request_trace.c.outcome == "ok",
-                        )
-                    )
-                ).one_or_none()
+                binding = (await conn.execute(lookup)).one_or_none()
             if (
                 not binding
                 or not binding.reference_date
@@ -487,6 +486,11 @@ def create_app(
                 media_type="application/octet-stream",
                 headers={"Content-Disposition": "attachment", "X-Content-Type-Options": "nosniff"},
             )
+        if binding is not None:
+            # The audit outcome or citation may have changed during file I/O.
+            async with repo.transaction() as conn:
+                if (await conn.execute(lookup)).one_or_none() != binding:
+                    raise missing
         if (
             scope != await sources.scope(repo, access.token_hash, access.principal, old)
             or await repo.principal(access.token_hash) != access.principal
